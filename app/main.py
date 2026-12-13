@@ -137,6 +137,11 @@ app.include_router(amazon_ads.router, prefix="/amazon-ads")
 app.include_router(amazon_ads.router, prefix="/api/v1/amazon-ads")
 # Startup event removed
 
+@app.get("/")
+async def root():
+    return {"status": "ok", "service": "Netuads API"}
+
+
 @app.get("/health")
 async def health_check():
     return {"status": "ok"}
