@@ -15,7 +15,7 @@ app = FastAPI(title="Amazon Ads Management Platform API", lifespan=lifespan)
 
 from app.config import settings
 
-origins = [o.strip() for o in settings.FRONTEND_URL.split(",") if o.strip()]
+origins = [o.strip().rstrip("/") for o in settings.FRONTEND_URL.split(",") if o.strip()]
 
 app.add_middleware(
     CORSMiddleware,

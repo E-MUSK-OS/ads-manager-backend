@@ -16,11 +16,11 @@ This guide details the exact AWS infrastructure and permissions required to rece
 2. Click **Create queue**.
 3. Configuration:
    - **Type:** Standard (FIFO queues are **not** supported by Amazon Marketing Stream).
-   - **Name:** `adsmanager-ams-stream-queue` (or your preferred name).
+   - **Name:** `netuads-ams-stream-queue` (or your preferred name).
    - **Visibility timeout:** 300 seconds (5 minutes).
    - **Message retention period:** 4 days (or up to 14 days).
    - **Server-side encryption:** Enabled (Amazon SQS-managed key `SSE-SQS`).
-4. Copy your queue's **ARN** (e.g. `arn:aws:sqs:eu-west-1:123456789012:adsmanager-ams-stream-queue`) and **URL**.
+4. Copy your queue's **ARN** (e.g. `arn:aws:sqs:eu-west-1:123456789012:netuads-ams-stream-queue`) and **URL**.
 
 ---
 
@@ -39,10 +39,10 @@ To allow Amazon Marketing Stream to publish messages into your queue, edit your 
         "Service": "marketingstream.amazonaws.com"
       },
       "Action": "sqs:SendMessage",
-      "Resource": "arn:aws:sqs:eu-west-1:YOUR_ACCOUNT_ID:adsmanager-ams-stream-queue",
+      "Resource": "arn:aws:sqs:eu-west-1:YOUR_ACCOUNT_ID:netuads-ams-stream-queue",
       "Condition": {
         "ArnEquals": {
-          "aws:SourceArn": "arn:aws:sqs:eu-west-1:YOUR_ACCOUNT_ID:adsmanager-ams-stream-queue"
+          "aws:SourceArn": "arn:aws:sqs:eu-west-1:YOUR_ACCOUNT_ID:netuads-ams-stream-queue"
         }
       }
     }
@@ -68,7 +68,7 @@ curl --location --request POST 'https://advertising-api-eu.amazon.com/streams/su
   "dataSetId": "sp-traffic",
   "destination": {
     "sqsDestination": {
-      "queueArn": "arn:aws:sqs:eu-west-1:YOUR_ACCOUNT_ID:adsmanager-ams-stream-queue"
+      "queueArn": "arn:aws:sqs:eu-west-1:YOUR_ACCOUNT_ID:netuads-ams-stream-queue"
     }
   }
 }'
@@ -85,7 +85,7 @@ curl --location --request POST 'https://advertising-api-eu.amazon.com/streams/su
   "dataSetId": "sp-conversion",
   "destination": {
     "sqsDestination": {
-      "queueArn": "arn:aws:sqs:eu-west-1:YOUR_ACCOUNT_ID:adsmanager-ams-stream-queue"
+      "queueArn": "arn:aws:sqs:eu-west-1:YOUR_ACCOUNT_ID:netuads-ams-stream-queue"
     }
   }
 }'

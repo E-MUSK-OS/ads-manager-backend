@@ -1,4 +1,4 @@
-# Ads Manager - Backend
+# Netuads - Backend
 
 This is the FastAPI backend for the AI-Powered Amazon Ads Management Platform.
 
@@ -53,7 +53,7 @@ AMAZON_OAUTH_STATE_TTL_MINUTES=10
    - Backend generates a cryptographically secure, random 32-byte one-time `state` token.
    - The state hash (SHA-256) is persisted in `amazon_oauth_states` with a 10-minute TTL.
    - Backend constructs the regional authorization URL pointing to `https://eu.account.amazon.com/ap/oa` (for India / EU region) with parameters: `client_id`, `scope=advertising::campaign_management`, `response_type=code`, `redirect_uri`, and `state`.
-3. **User Consent**: The user is redirected to Amazon's consent dialog to authorize AdsManager for Sponsored Products management.
+3. **User Consent**: The user is redirected to Amazon's consent dialog to authorize Netuads for Sponsored Products management.
 4. **Direct Browser Callback (`GET /amazon-ads/callback`)**:
    - After approval, Amazon redirects the user's browser directly to the backend callback endpoint:
      `https://api.netutechno.com/api/v1/amazon-ads/callback?code=...&state=...`

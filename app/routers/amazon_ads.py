@@ -1,4 +1,4 @@
-"""Amazon Ads (Login with Amazon, LWA) OAuth Connection Router for NETU TECHNO AdsManager.
+"""Amazon Ads (Login with Amazon, LWA) OAuth Connection Router for NETU TECHNO Netuads.
 
 Follows official Amazon Ads API documentation:
 - Authorization Grant: https://advertising.amazon.com/API/docs/en-us/guides/get-started/create-authorization-grant

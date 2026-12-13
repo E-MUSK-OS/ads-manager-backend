@@ -2,14 +2,14 @@ import os
 import sys
 import subprocess
 
-OUTPUT_PDF_PATH = r"D:\ads manager\ads manager\AdsManager_Phase_0_to_7_Summary.pdf"
+OUTPUT_PDF_PATH = r"D:\ads manager\ads manager\Netuads_Phase_0_to_7_Summary.pdf"
 TEMP_HTML_PATH = r"D:\ads manager\ads manager\temp_summary.html"
 
 HTML_CONTENT = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>AdsManager — Phase 0 to Phase 7 Comprehensive Executive & Engineering Summary</title>
+<title>Netuads — Phase 0 to Phase 7 Comprehensive Executive & Engineering Summary</title>
 <style>
   @page {
     size: A4;
@@ -237,7 +237,7 @@ HTML_CONTENT = """<!DOCTYPE html>
     <span class="badge badge-primary">Amazon Sponsored Products</span>
     <span class="badge badge-success">India Marketplace (A21TJRUUN4KGV)</span>
   </div>
-  <h1>AdsManager: Phase 0 to Phase 7 Complete Summary</h1>
+  <h1>Netuads: Phase 0 to Phase 7 Complete Summary</h1>
   <div class="subtitle">Complete Technical & Functional Specification of All Delivered Phases (Foundations, API Integration, Campaign Console, Safeguards, Detail View, and Amazon Marketing Stream)</div>
   
   <div class="meta-grid">
@@ -267,7 +267,7 @@ HTML_CONTENT = """<!DOCTYPE html>
     <span class="section-tag">High-Level Overview</span>
   </div>
   <p>
-    The <strong>AdsManager</strong> platform is an enterprise-grade campaign intelligence and operational console built specifically for Amazon Sponsored Products (SP) advertisers in India. Over the course of <strong>Phases 0 through 7</strong>, the system was transformed from initial foundational requirements into an end-to-end, real-time advertising management system strictly bound to the official <strong>Amazon Advertising API</strong> and <strong>Amazon Marketing Stream (AMS)</strong>.
+    The <strong>Netuads</strong> platform is an enterprise-grade campaign intelligence and operational console built specifically for Amazon Sponsored Products (SP) advertisers in India. Over the course of <strong>Phases 0 through 7</strong>, the system was transformed from initial foundational requirements into an end-to-end, real-time advertising management system strictly bound to the official <strong>Amazon Advertising API</strong> and <strong>Amazon Marketing Stream (AMS)</strong>.
   </p>
   <p>
     Core engineering tenets strictly upheld across all phases include:
@@ -447,7 +447,7 @@ HTML_CONTENT = """<!DOCTYPE html>
   </p>
   <ul>
     <li><strong>Database Storage:</strong> Additive migration <code>c3d4e5f6a7b9_add_campaign_bid_thresholds_table.py</code> introducing <code>campaign_bid_thresholds</code> with <code>min_bid</code>, <code>max_bid</code>, and <code>target_acos</code>.</li>
-    <li><strong>Honest Local Safeguard Banner:</strong> The <code>BidThresholdModal</code> features a prominent disclosure: <em>"Saved in AdsManager. Not applied to Amazon."</em> to prevent seller confusion.</li>
+    <li><strong>Honest Local Safeguard Banner:</strong> The <code>BidThresholdModal</code> features a prominent disclosure: <em>"Saved in Netuads. Not applied to Amazon."</em> to prevent seller confusion.</li>
     <li><strong>Validation & History Tracking:</strong> Enforces minimum bid of ₹1.00, maximum bid of ₹5,000.00, and target ACOS of 1%–200%. Every adjustment generates an immutable audit event in <code>CampaignHistory</code> under <code>BID_THRESHOLD_UPDATE</code>.</li>
   </ul>
 </div>
@@ -595,7 +595,7 @@ HTML_CONTENT = """<!DOCTYPE html>
 
 <!-- Sign-off footer -->
 <div style="margin-top: 30px; padding-top: 12px; border-top: 1px solid #e2e8f0; font-size: 8pt; color: #64748b; display: flex; justify-content: space-between;">
-  <span>AdsManager System Architecture Documentation</span>
+  <span>Netuads System Architecture Documentation</span>
   <span>Generated on November 18, 2026 | Certified Complete (Phases 0–7)</span>
 </div>
 

@@ -298,7 +298,7 @@ async def handle_amazon_callback(
     if not profiles:
         raise HTTPException(
             status_code=400,
-            detail="No Amazon India (IN) advertising profiles found. AdsManager currently supports Amazon India only.",
+            detail="No Amazon India (IN) advertising profiles found. Netuads currently supports Amazon India only.",
         )
 
     # Pre-check: refuse the whole callback if any profile belongs to another user.
@@ -315,7 +315,7 @@ async def handle_amazon_callback(
         if existing_acc.user_id != current_user.id:
             raise HTTPException(
                 status_code=409,
-                detail="This Amazon Ads profile is already connected to another AdsManager account.",
+                detail="This Amazon Ads profile is already connected to another Netuads account.",
             )
 
     connected_accounts: list[AdsAccount] = []

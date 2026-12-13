@@ -2602,7 +2602,7 @@ async def put_campaign_bid_threshold(
     min_str = f"₹{payload.min_bid:.2f}" if payload.min_bid is not None else "None"
     max_str = f"₹{payload.max_bid:.2f}" if payload.max_bid is not None else "None"
     acos_str = f"{payload.target_acos:.1f}%" if payload.target_acos is not None else "None"
-    desc = f"Updated bid thresholds: Min: {min_str}, Max: {max_str}, Target ACOS: {acos_str} (Saved in AdsManager)"
+    desc = f"Updated bid thresholds: Min: {min_str}, Max: {max_str}, Target ACOS: {acos_str} (Saved in Netuads)"
 
     history_entry = CampaignHistory(
         campaign_id=campaign.id,
@@ -2652,7 +2652,7 @@ async def delete_campaign_bid_threshold(
             campaign_id=campaign.id,
             event_type="BID_THRESHOLD_UPDATE",
             event_title="Bid Thresholds Cleared",
-            description="Cleared bid thresholds in AdsManager",
+            description="Cleared bid thresholds in Netuads",
             previous_value=json.dumps(old_values),
             new_value=None,
             user_id=current_user.id,

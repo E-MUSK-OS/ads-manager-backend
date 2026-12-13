@@ -60,7 +60,7 @@ class AmazonConnection(Base):
 class AmazonProfile(Base):
     """
     Stores Amazon Advertising profiles associated with an AmazonConnection.
-    Users select which profile to connect to AdsManager.
+    Users select which profile to connect to Netuads.
     """
     __tablename__ = "amazon_profiles"
 

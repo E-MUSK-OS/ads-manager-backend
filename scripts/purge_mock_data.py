@@ -30,7 +30,7 @@ from app.models.campaign_draft import CampaignDraft
 
 async def inspect_and_purge(execute: bool = False):
     print("=" * 60)
-    print("AdsManager - Purge Mock & Duplicate Ads Accounts")
+    print("Netuads - Purge Mock & Duplicate Ads Accounts")
     print(f"Mode: {'EXECUTE (Permanent deletion)' if execute else 'DRY RUN (Analysis only, no changes)'}")
     print("=" * 60)
 
