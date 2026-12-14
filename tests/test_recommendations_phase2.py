@@ -37,6 +37,16 @@ async def test_meta_endpoint(client_a: AsyncClient, client_b: AsyncClient, accou
     resp_foreign = await client_a.get(f"/recommendations/meta?ads_account_id={account_b.id}")
     assert resp_foreign.status_code == 404
 
+    # Meta without ads_account_id falls back to default IN marketplace metadata
+    resp_default = await client_a.get("/recommendations/meta")
+    assert resp_default.status_code == 200, resp_default.text
+    data_default = resp_default.json()
+    assert data_default["currency"]["code"] == "INR"
+    assert "LAST_30_DAYS" in data_default["date_filters"]
+    assert "spend" in data_default["metrics"]
+    assert "GTE" in data_default["operators"]
+    assert len(data_default["templates"]) > 0
+
 
 @pytest.mark.asyncio
 async def test_validator_errors_carry_correct_fields(client_a: AsyncClient, account_a, db_session: AsyncSession):

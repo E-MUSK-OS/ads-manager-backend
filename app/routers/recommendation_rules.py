@@ -99,12 +99,15 @@ async def load_owned_rule(
 
 @router.get("/meta")
 async def get_meta(
-    ads_account_id: int = Query(...),
+    ads_account_id: Optional[int] = Query(default=None),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    account = await assert_owned_account(db, ads_account_id, current_user)
-    m_rules = marketplace_or_in(account.marketplace)
+    marketplace = "IN"
+    if ads_account_id is not None:
+        account = await assert_owned_account(db, ads_account_id, current_user)
+        marketplace = account.marketplace
+    m_rules = marketplace_or_in(marketplace)
 
     return {
         "date_filters": DATE_FILTERS,
@@ -117,7 +120,7 @@ async def get_meta(
         "actions": get_visible_actions(),
         "templates": [
             {
-                **resolve_template(t, account.marketplace),
+                **resolve_template(t, marketplace),
                 "available": True,
             }
             for t in get_visible_templates()
