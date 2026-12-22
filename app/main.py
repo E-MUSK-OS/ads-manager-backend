@@ -6,6 +6,7 @@ import logging
 logging.basicConfig(level=logging.INFO)
 
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -15,7 +16,33 @@ app = FastAPI(title="Amazon Ads Management Platform API", lifespan=lifespan)
 
 from app.config import settings
 
-origins = [o.strip().rstrip("/") for o in settings.FRONTEND_URL.split(",") if o.strip()]
+
+def _build_cors_origins() -> list[str]:
+    candidates = [
+        o.strip()
+        for raw in (settings.FRONTEND_URL, settings.FRONTEND_BASE_URL or "")
+        for o in raw.split(",")
+        if o.strip()
+    ]
+    if settings.ENVIRONMENT.lower() == "production":
+        candidates.extend(["https://netuadvertise.io", "https://www.netuadvertise.io"])
+
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in candidates:
+        parsed = urlsplit(item)
+        origin = (
+            f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+            if parsed.scheme and parsed.netloc
+            else item.rstrip("/")
+        )
+        if origin and origin not in seen:
+            seen.add(origin)
+            normalized.append(origin)
+    return normalized
+
+
+origins = _build_cors_origins()
 
 app.add_middleware(
     CORSMiddleware,
