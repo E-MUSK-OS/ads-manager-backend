@@ -6,6 +6,7 @@ import logging
 logging.basicConfig(level=logging.INFO)
 
 from contextlib import asynccontextmanager
+import re
 from urllib.parse import urlsplit
 
 @asynccontextmanager
@@ -43,10 +44,20 @@ def _build_cors_origins() -> list[str]:
 
 
 origins = _build_cors_origins()
+ALLOW_ORIGIN_REGEX = r"https://ads-manager-frontend(?:-[a-z0-9-]+)?\.vercel\.app"
+_ORIGIN_PATTERN = re.compile(ALLOW_ORIGIN_REGEX)
+
+
+def _is_allowed_origin(origin: str | None) -> bool:
+    if not origin:
+        return False
+    return origin in origins or bool(_ORIGIN_PATTERN.fullmatch(origin))
+
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
+    allow_origin_regex=ALLOW_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -62,12 +73,21 @@ from fastapi.exceptions import RequestValidationError
 from fastapi import HTTPException
 from app.routers.amazon_ads import AmazonAdsException
 
+
+def _cors_headers(request: Request) -> dict[str, str]:
+    origin = request.headers.get("origin")
+    if origin and _is_allowed_origin(origin):
+        return {
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Credentials": "true",
+            "Vary": "Origin",
+        }
+    return {}
+
+
 @app.exception_handler(AmazonAdsException)
 async def amazon_ads_exception_handler(request: Request, exc: AmazonAdsException):
-    headers = {}
-    origin = request.headers.get("origin")
-    if origin in origins:
-        headers = {"Access-Control-Allow-Origin": origin, "Access-Control-Allow-Credentials": "true", "Vary": "Origin"}
+    headers = _cors_headers(request)
     return JSONResponse(
         status_code=exc.status_code,
         content={"success": False, "message": exc.message, "code": exc.code},
@@ -76,10 +96,7 @@ async def amazon_ads_exception_handler(request: Request, exc: AmazonAdsException
 
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):
-    headers = {}
-    origin = request.headers.get("origin")
-    if origin in origins:
-        headers = {"Access-Control-Allow-Origin": origin, "Access-Control-Allow-Credentials": "true", "Vary": "Origin"}
+    headers = _cors_headers(request)
     path = request.url.path
     if path.startswith("/amazon-ads") or path.startswith("/api/v1/amazon-ads"):
         code = "UNAUTHORIZED" if exc.status_code in (401, 403) else (
@@ -105,10 +122,7 @@ async def request_validation_exception_handler(request: Request, exc: RequestVal
         loc = err.get("loc", [])
         field = ".".join(str(x) for x in loc[1:]) if len(loc) > 1 else str(loc[0]) if loc else ""
         errors.append({"field": field, "message": str(err.get("msg", "Invalid value"))})
-    headers = {}
-    origin = request.headers.get("origin")
-    if origin in origins:
-        headers = {"Access-Control-Allow-Origin": origin, "Access-Control-Allow-Credentials": "true", "Vary": "Origin"}
+    headers = _cors_headers(request)
     path = request.url.path
     if path.startswith("/amazon-ads") or path.startswith("/api/v1/amazon-ads"):
         return JSONResponse(
@@ -124,10 +138,7 @@ async def request_validation_exception_handler(request: Request, exc: RequestVal
 
 @app.exception_handler(ServiceValidationError)
 async def service_validation_exception_handler(request: Request, exc: ServiceValidationError):
-    headers = {}
-    origin = request.headers.get("origin")
-    if origin in origins:
-        headers = {"Access-Control-Allow-Origin": origin, "Access-Control-Allow-Credentials": "true", "Vary": "Origin"}
+    headers = _cors_headers(request)
     return JSONResponse(
         status_code=422,
         content={"detail": exc.errors},
@@ -137,10 +148,7 @@ async def service_validation_exception_handler(request: Request, exc: ServiceVal
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
     logging.error("Unhandled error on %s %s\n%s", request.method, request.url, traceback.format_exc())
-    headers = {}
-    origin = request.headers.get("origin")
-    if origin in origins:
-        headers = {"Access-Control-Allow-Origin": origin, "Access-Control-Allow-Credentials": "true", "Vary": "Origin"}
+    headers = _cors_headers(request)
     return JSONResponse(
         status_code=500,
         content={"detail": "Internal server error"},
