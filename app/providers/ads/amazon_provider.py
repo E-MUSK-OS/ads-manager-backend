@@ -19,9 +19,12 @@ from app.models.ads_account import AdsAccount
 from app.models.campaign import Campaign
 from app.models.campaign_history import CampaignHistory
 from app.models.campaign_status_daily import CampaignStatusDaily
+from app.models.keyword import Keyword
 from app.models.metric_daily import MetricDaily
+from app.models.negative_keyword import NegativeKeyword
 from app.models.placement_metric_daily import PlacementMetricDaily
 from app.models.sync_run import SyncRun
+from app.models.target import Target
 from app.providers.ads.base import AdsProvider
 
 logger = logging.getLogger(__name__)
@@ -502,10 +505,10 @@ class AmazonAdsProvider(AdsProvider):
 
         return upserted_campaigns
 
-    async def fetch_sp_ad_groups(self, account: AdsAccount, campaigns: list[Campaign]):
-        """Fetch and sync paginated Sponsored Products ad groups."""
+    async def fetch_sp_ad_groups(self, account: AdsAccount, campaigns: list[Campaign]) -> dict[str, AdGroup]:
+        """Fetch and sync paginated Sponsored Products ad groups. Returns {external_id: AdGroup}."""
         if not campaigns:
-            return
+            return {}
 
         ad_groups_data: list[dict[str, Any]] = []
         next_token: Optional[str] = None
@@ -533,6 +536,16 @@ class AmazonAdsProvider(AdsProvider):
                 break
 
         camp_by_amzn_id = {c.amazon_campaign_id: c.id for c in campaigns if c.amazon_campaign_id}
+        camp_ids = list({c.id for c in campaigns})
+        existing_ags = (
+            await self.db.execute(select(AdGroup).where(AdGroup.campaign_id.in_(camp_ids)))
+        ).scalars().all()
+        by_ext: dict[str, AdGroup] = {
+            str(ag.external_id): ag for ag in existing_ags if ag.external_id
+        }
+        by_camp_name: dict[tuple[int, str], AdGroup] = {
+            (ag.campaign_id, ag.name): ag for ag in existing_ags
+        }
 
         for ag_rec in ad_groups_data:
             amzn_camp_id = str(ag_rec.get("campaignId"))
@@ -540,6 +553,7 @@ class AmazonAdsProvider(AdsProvider):
             if not camp_id:
                 continue
 
+            ext_ag_id = str(ag_rec.get("adGroupId") or "") or None
             name = ag_rec.get("name", "Ad Group")
             raw_bid = ag_rec.get("defaultBid")
             if isinstance(raw_bid, dict):
@@ -547,18 +561,310 @@ class AmazonAdsProvider(AdsProvider):
             default_bid = float(raw_bid or 15.0)
             state = str(ag_rec.get("state") or "ENABLED").upper()
 
-            existing_ag_res = await self.db.execute(
-                select(AdGroup).where(AdGroup.campaign_id == camp_id, AdGroup.name == name)
-            )
-            existing_ag = existing_ag_res.scalars().first()
+            existing_ag = (by_ext.get(ext_ag_id) if ext_ag_id else None) or by_camp_name.get((camp_id, name))
             if existing_ag:
                 existing_ag.default_bid = default_bid
                 existing_ag.state = state
+                existing_ag.name = name
+                if ext_ag_id and not existing_ag.external_id:
+                    existing_ag.external_id = ext_ag_id
+                if ext_ag_id:
+                    by_ext[ext_ag_id] = existing_ag
             else:
-                ag = AdGroup(campaign_id=camp_id, name=name, default_bid=default_bid, state=state)
+                ag = AdGroup(
+                    campaign_id=camp_id,
+                    external_id=ext_ag_id,
+                    name=name,
+                    default_bid=default_bid,
+                    state=state,
+                )
                 self.db.add(ag)
+                if ext_ag_id:
+                    by_ext[ext_ag_id] = ag
+                by_camp_name[(camp_id, name)] = ag
 
         await self.db.commit()
+        return by_ext
+
+    async def fetch_sp_keywords(
+        self,
+        account: AdsAccount,
+        campaigns: list[Campaign],
+        ad_groups_by_ext: dict[str, AdGroup],
+    ) -> int:
+        """Fetch and upsert paginated Sponsored Products keywords via POST /sp/keywords/list."""
+        if not ad_groups_by_ext:
+            return 0
+
+        keywords_data: list[dict[str, Any]] = []
+        next_token: Optional[str] = None
+        while True:
+            payload: dict[str, Any] = {"maxResults": 1000}
+            if next_token:
+                payload["nextToken"] = next_token
+
+            resp = await self.request_api(
+                account=account,
+                method="POST",
+                path="/sp/keywords/list",
+                json_data=payload,
+                content_type="application/vnd.spKeyword.v3+json",
+                accept="application/vnd.spKeyword.v3+json",
+            )
+            if resp.status_code != 200:
+                logger.warning("Failed to list SP keywords: %s %s", resp.status_code, resp.text)
+                break
+
+            page_json = resp.json()
+            keywords_data.extend(page_json.get("keywords", []))
+            next_token = page_json.get("nextToken")
+            if not next_token:
+                break
+
+        if not keywords_data:
+            return 0
+
+        ag_db_ids = list({ag.id for ag in ad_groups_by_ext.values() if ag.id})
+        existing_kws = (
+            await self.db.execute(select(Keyword).where(Keyword.ad_group_id.in_(ag_db_ids)))
+        ).scalars().all() if ag_db_ids else []
+        by_ext = {str(k.external_id): k for k in existing_kws if k.external_id}
+        by_key = {(k.ad_group_id, k.keyword_text, k.match_type): k for k in existing_kws}
+
+        synced = 0
+        for rec in keywords_data:
+            ag = ad_groups_by_ext.get(str(rec.get("adGroupId") or ""))
+            if not ag or not ag.id:
+                continue
+            ext_id = str(rec.get("keywordId") or "") or None
+            kw_text = str(rec.get("keywordText") or "").strip()
+            match_type = str(rec.get("matchType") or "BROAD").upper()
+            if not kw_text:
+                continue
+            state = str(rec.get("state") or "ENABLED").upper()
+            raw_bid = rec.get("bid")
+            bid = float(raw_bid) if raw_bid is not None else None
+
+            existing = (by_ext.get(ext_id) if ext_id else None) or by_key.get((ag.id, kw_text, match_type))
+            if existing:
+                existing.keyword_text = kw_text
+                existing.match_type = match_type
+                existing.state = state
+                existing.bid = bid
+                if ext_id and not existing.external_id:
+                    existing.external_id = ext_id
+            else:
+                kw = Keyword(
+                    ad_group_id=ag.id,
+                    external_id=ext_id,
+                    keyword_text=kw_text,
+                    match_type=match_type,
+                    state=state,
+                    bid=bid,
+                )
+                self.db.add(kw)
+                if ext_id:
+                    by_ext[ext_id] = kw
+                by_key[(ag.id, kw_text, match_type)] = kw
+            synced += 1
+
+        await self.db.commit()
+        return synced
+
+    async def fetch_sp_targets(
+        self,
+        account: AdsAccount,
+        campaigns: list[Campaign],
+        ad_groups_by_ext: dict[str, AdGroup],
+    ) -> int:
+        """Fetch and upsert paginated SP auto & product/category targets via POST /sp/targets/list."""
+        if not ad_groups_by_ext:
+            return 0
+
+        targets_data: list[dict[str, Any]] = []
+        next_token: Optional[str] = None
+        while True:
+            payload: dict[str, Any] = {"maxResults": 1000}
+            if next_token:
+                payload["nextToken"] = next_token
+
+            resp = await self.request_api(
+                account=account,
+                method="POST",
+                path="/sp/targets/list",
+                json_data=payload,
+                content_type="application/vnd.spTargetingClause.v3+json",
+                accept="application/vnd.spTargetingClause.v3+json",
+            )
+            if resp.status_code != 200:
+                logger.warning("Failed to list SP targets: %s %s", resp.status_code, resp.text)
+                break
+
+            page_json = resp.json()
+            targets_data.extend(page_json.get("targetingClauses", []))
+            next_token = page_json.get("nextToken")
+            if not next_token:
+                break
+
+        if not targets_data:
+            return 0
+
+        auto_expr_map = {
+            "QUERY_HIGH_REL_MATCHES": "CLOSE_MATCH",
+            "QUERY_BROAD_REL_MATCHES": "LOOSE_MATCH",
+            "ASIN_SUBSTITUTE_RELATED": "SUBSTITUTES",
+            "ASIN_ACCESSORY_RELATED": "COMPLEMENTS",
+        }
+
+        ag_db_ids = list({ag.id for ag in ad_groups_by_ext.values() if ag.id})
+        existing_targets = (
+            await self.db.execute(select(Target).where(Target.ad_group_id.in_(ag_db_ids)))
+        ).scalars().all() if ag_db_ids else []
+        by_key = {
+            (t.ad_group_id, t.target_type, t.expression_type, t.expression_value): t
+            for t in existing_targets
+        }
+
+        synced = 0
+        for rec in targets_data:
+            ag = ad_groups_by_ext.get(str(rec.get("adGroupId") or ""))
+            if not ag or not ag.id:
+                continue
+
+            expr_list = rec.get("expression") or []
+            first_expr = expr_list[0] if isinstance(expr_list, list) and expr_list else {}
+            raw_type = str(first_expr.get("type") or "").upper()
+            raw_val = first_expr.get("value")
+
+            if raw_type in auto_expr_map:
+                target_type = "AUTO_GROUP"
+                expr_type = auto_expr_map[raw_type]
+                expr_value = expr_type
+            elif "CATEGORY" in raw_type or ("KEYWORD_GROUP" in raw_type and str(raw_val or "").lower() == "category"):
+                target_type = "CATEGORY"
+                expr_type = raw_type if raw_type else "CATEGORY_SAME_AS"
+                expr_value = str(raw_val or raw_type)
+            else:
+                target_type = "ASIN"
+                expr_type = raw_type or "ASIN_SAME_AS"
+                expr_value = str(raw_val or raw_type or "UNKNOWN")
+
+            raw_state = str(rec.get("state") or "ENABLED").upper()
+            state = raw_state if raw_state in ("ENABLED", "PAUSED", "ARCHIVED") else "PAUSED"
+            raw_bid = rec.get("bid")
+            bid = float(raw_bid) if raw_bid is not None else None
+
+            key = (ag.id, target_type, expr_type, expr_value)
+            existing = by_key.get(key)
+            if existing:
+                existing.state = state
+                existing.bid = bid
+            else:
+                tg = Target(
+                    campaign_id=ag.campaign_id,
+                    ad_group_id=ag.id,
+                    target_type=target_type,
+                    expression_type=expr_type,
+                    expression_value=expr_value,
+                    bid=bid,
+                    state=state,
+                )
+                self.db.add(tg)
+                by_key[key] = tg
+            synced += 1
+
+        await self.db.commit()
+        return synced
+
+    async def fetch_sp_negative_keywords(
+        self,
+        account: AdsAccount,
+        campaigns: list[Campaign],
+        ad_groups_by_ext: dict[str, AdGroup],
+    ) -> int:
+        """Fetch and insert active SP ad-group and campaign negative keywords."""
+        if not campaigns:
+            return 0
+
+        camp_by_amzn_id = {c.amazon_campaign_id: c.id for c in campaigns if c.amazon_campaign_id}
+        camp_ids = [c.id for c in campaigns]
+        existing_negs = (
+            await self.db.execute(select(NegativeKeyword).where(NegativeKeyword.campaign_id.in_(camp_ids)))
+        ).scalars().all()
+        existing_keys = {
+            (n.campaign_id, n.ad_group_id, n.keyword_text, n.match_type)
+            for n in existing_negs
+        }
+
+        added = 0
+        endpoints = [
+            ("/sp/negativeKeywords/list", "application/vnd.spNegativeKeyword.v3+json", "negativeKeywords", True),
+            ("/sp/campaignNegativeKeywords/list", "application/vnd.spCampaignNegativeKeyword.v3+json", "campaignNegativeKeywords", False),
+        ]
+        for path, media_type, body_key, is_ad_group_level in endpoints:
+            next_token: Optional[str] = None
+            while True:
+                payload: dict[str, Any] = {
+                    "maxResults": 1000,
+                    "stateFilter": {"include": ["ENABLED"]},
+                }
+                if next_token:
+                    payload["nextToken"] = next_token
+
+                resp = await self.request_api(
+                    account=account,
+                    method="POST",
+                    path=path,
+                    json_data=payload,
+                    content_type=media_type,
+                    accept=media_type,
+                )
+                if resp.status_code != 200:
+                    logger.warning("Failed to list SP %s: %s %s", body_key, resp.status_code, resp.text)
+                    break
+
+                page_json = resp.json()
+                for rec in page_json.get(body_key, []):
+                    if str(rec.get("state") or "ENABLED").upper() == "ARCHIVED":
+                        continue
+                    match_type = str(rec.get("matchType") or "").upper()
+                    if match_type not in ("NEGATIVE_EXACT", "NEGATIVE_PHRASE"):
+                        continue
+                    kw_text = str(rec.get("keywordText") or "").strip()
+                    if not kw_text:
+                        continue
+
+                    camp_id = camp_by_amzn_id.get(str(rec.get("campaignId") or ""))
+                    if not camp_id:
+                        continue
+
+                    ag_id: Optional[int] = None
+                    if is_ad_group_level:
+                        ag = ad_groups_by_ext.get(str(rec.get("adGroupId") or ""))
+                        if not ag or not ag.id:
+                            continue
+                        ag_id = ag.id
+
+                    key = (camp_id, ag_id, kw_text, match_type)
+                    if key not in existing_keys:
+                        self.db.add(
+                            NegativeKeyword(
+                                campaign_id=camp_id,
+                                ad_group_id=ag_id,
+                                keyword_text=kw_text,
+                                match_type=match_type,
+                            )
+                        )
+                        existing_keys.add(key)
+                        added += 1
+
+                next_token = page_json.get("nextToken")
+                if not next_token:
+                    break
+
+        if added:
+            await self.db.commit()
+        return added
 
     async def request_and_download_report(
         self,
@@ -643,10 +949,12 @@ class AmazonAdsProvider(AdsProvider):
             poll_start = datetime.now(timezone.utc)
             download_url: Optional[str] = None
             attempt = 0
+            reused_duplicate = create_resp.status_code == 425
 
             while (datetime.now(timezone.utc) - poll_start).total_seconds() < REPORT_POLL_TIMEOUT_SECONDS:
-                poll_delay = min(3.0 + (attempt * 2.0), 15.0)
-                await asyncio.sleep(poll_delay)
+                poll_delay = 0.0 if (attempt == 0 and reused_duplicate) else min(3.0 + (attempt * 2.0), 15.0)
+                if poll_delay > 0:
+                    await asyncio.sleep(poll_delay)
                 attempt += 1
 
                 poll_resp = await self.request_api(
@@ -886,11 +1194,36 @@ class AmazonAdsProvider(AdsProvider):
             # 2. Fetch & upsert campaigns
             campaigns = await self.fetch_sp_campaigns(account)
 
-            # 3. Fetch & upsert ad groups
-            await self.fetch_sp_ad_groups(account, campaigns)
+            # 3. Fetch & upsert ad groups, keywords, targets, negative keywords
+            ad_groups_by_ext = await self.fetch_sp_ad_groups(account, campaigns)
+            await self.fetch_sp_keywords(account, campaigns, ad_groups_by_ext)
+            await self.fetch_sp_targets(account, campaigns, ad_groups_by_ext)
+            await self.fetch_sp_negative_keywords(account, campaigns, ad_groups_by_ext)
 
             # 4. Request, poll, and download reporting metrics
-            report_records = await self.request_and_download_report(account, start_date, end_date)
+            try:
+                report_records = await self.request_and_download_report(account, start_date, end_date)
+            except HTTPException as report_exc:
+                if report_exc.status_code == 504:
+                    now_partial = datetime.now(timezone.utc)
+                    account.sync_status = "idle"
+                    account.connection_status = "connected"
+                    sync_run.status = "completed"
+                    sync_run.completed_at = now_partial
+                    sync_run.campaigns_count = len(campaigns)
+                    sync_run.metrics_rows_count = 0
+                    sync_run.error_message = (
+                        "Amazon performance report is still pending on Amazon servers; "
+                        "campaigns and targeting synced cleanly. Retry Sync shortly for metrics/ACOS."
+                    )
+                    await self.db.commit()
+                    return {
+                        "status": "partial",
+                        "campaigns_synced": len(campaigns),
+                        "metrics_rows_synced": 0,
+                        "message": sync_run.error_message,
+                    }
+                raise
 
             # 5. Upsert metrics
             upserted_count = await self.upsert_report_metrics(account, campaigns, report_records)

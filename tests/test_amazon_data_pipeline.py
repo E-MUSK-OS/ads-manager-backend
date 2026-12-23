@@ -551,3 +551,50 @@ async def test_report_425_duplicate_reuses_existing_report_id(db_session, mock_a
     assert len(records) == 1
     assert records[0]["campaignId"] == "c_dup_1"
 
+
+@pytest.mark.asyncio
+async def test_sync_keywords_targets_negatives_and_504_partial(db_session, mock_account, monkeypatch):
+    """Syncing inside-campaign entities (ad groups, keywords, targets, negatives) works and keeps structure if report times out."""
+    provider = AmazonAdsProvider(db_session)
+    monkeypatch.setattr(provider, "get_access_token", AsyncMock(return_value="mock_access_token"))
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/sp/campaigns/list"):
+            return httpx.Response(200, json={"campaigns": [{"campaignId": "c_1", "name": "Test Camp", "state": "ENABLED", "targetingType": "MANUAL", "budget": {"budget": 500.0}}]})
+        if path.endswith("/sp/adGroups/list"):
+            return httpx.Response(200, json={"adGroups": [{"adGroupId": "ag_1", "campaignId": "c_1", "name": "AG 1", "defaultBid": 10.0, "state": "ENABLED"}]})
+        if path.endswith("/sp/keywords/list"):
+            return httpx.Response(200, json={"keywords": [{"keywordId": "kw_1", "adGroupId": "ag_1", "campaignId": "c_1", "keywordText": "kurta men", "matchType": "EXACT", "state": "ENABLED", "bid": 5.5}]})
+        if path.endswith("/sp/targets/list"):
+            return httpx.Response(200, json={"targetingClauses": [{"targetId": "tg_1", "adGroupId": "ag_1", "campaignId": "c_1", "expression": [{"type": "QUERY_HIGH_REL_MATCHES"}], "state": "ENABLED", "bid": 4.0}]})
+        if path.endswith("/sp/negativeKeywords/list"):
+            return httpx.Response(200, json={"negativeKeywords": [{"keywordId": "nk_1", "adGroupId": "ag_1", "campaignId": "c_1", "keywordText": "free", "matchType": "NEGATIVE_EXACT", "state": "ENABLED"}]})
+        if path.endswith("/sp/campaignNegativeKeywords/list"):
+            return httpx.Response(200, json={"campaignNegativeKeywords": []})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(mock_handler)
+    monkeypatch.setattr(httpx, "AsyncClient", make_mock_client_factory(transport))
+
+    async def timeout_report(*args, **kwargs):
+        raise HTTPException(status_code=504, detail="Amazon report generation timed out after 300s")
+
+    monkeypatch.setattr(provider, "request_and_download_report", timeout_report)
+
+    res = await provider.sync_account_data(mock_account.id, force=True)
+    assert res["status"] == "partial"
+    assert res["campaigns_synced"] == 1
+
+    from app.models.keyword import Keyword
+    from app.models.negative_keyword import NegativeKeyword
+    from app.models.target import Target
+    from sqlalchemy import select
+
+    kws = (await db_session.execute(select(Keyword))).scalars().all()
+    tgs = (await db_session.execute(select(Target))).scalars().all()
+    negs = (await db_session.execute(select(NegativeKeyword))).scalars().all()
+    assert len(kws) == 1 and kws[0].keyword_text == "kurta men"
+    assert len(tgs) == 1 and tgs[0].expression_type == "CLOSE_MATCH"
+    assert len(negs) == 1 and negs[0].keyword_text == "free"
+
