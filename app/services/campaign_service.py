@@ -151,7 +151,7 @@ async def create_campaign(db: AsyncSession, account: AdsAccount, payload: Campai
             daily_budget=payload.daily_budget,
             target_acos=payload.target_acos,
             bidding_strategy=payload.bidding_strategy,
-            site=payload.site,
+            site=payload.site if payload.site in ("AMAZON_AND_BEYOND", "AMAZON_BUSINESS") else "AMAZON_AND_BEYOND",
             placement_top_pct=payload.placement_top_pct,
             placement_rest_pct=payload.placement_rest_pct,
             placement_product_page_pct=payload.placement_product_page_pct,

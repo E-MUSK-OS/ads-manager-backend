@@ -917,7 +917,7 @@ async def launch_wizard_campaign(
         placement_product_page_pct=prod_pct,
         placement_rest_pct=rest_pct,
         portfolio_name=payload.portfolio_name,
-        site=payload.site or "IN",
+        site=payload.site or "AMAZON_AND_BEYOND",
         negative_brands=list(payload.negative_brands or [])
     )
     db.add(c)

@@ -13,7 +13,7 @@ class Campaign(Base):
         CheckConstraint("placement_product_page_pct >= 0 AND placement_product_page_pct <= 900", name="ck_campaign_placement_product_page"),
         CheckConstraint("state IN ('ENABLED', 'PAUSED', 'ARCHIVED')", name="ck_campaign_state"),
         CheckConstraint("delivery_status IN ('DELIVERING', 'OUT_OF_BUDGET', 'PAUSED', 'ARCHIVED', 'ENDED')", name="ck_campaign_delivery_status"),
-        CheckConstraint("site IN ('IN', 'AMAZON_AND_BEYOND', 'AMAZON_BUSINESS')", name="ck_campaign_site"),
+        CheckConstraint("site IN ('AMAZON_AND_BEYOND', 'AMAZON_BUSINESS')", name="ck_campaign_site"),
     )
 
     id = Column(Integer, primary_key=True, index=True)
@@ -26,7 +26,7 @@ class Campaign(Base):
     daily_budget = Column(Float, default=100.0, nullable=False)
     targeting_type = Column(String, default="MANUAL", nullable=False)
     campaign_type = Column(String, default="SPONSORED_PRODUCTS", nullable=False)
-    site = Column(String, nullable=False, server_default="IN", default="IN")
+    site = Column(String, nullable=False, server_default="AMAZON_AND_BEYOND", default="AMAZON_AND_BEYOND")
     portfolio_name = Column(String, nullable=True)
     product_id = Column(Integer, ForeignKey("products.id", ondelete="SET NULL"), nullable=True, index=True)
 

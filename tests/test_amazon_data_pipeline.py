@@ -474,3 +474,80 @@ async def test_sync_cancelled_clears_sync_status_lock(db_session, mock_account, 
     await db_session.refresh(mock_account)
     assert mock_account.sync_status == "failed"
 
+
+@pytest.mark.asyncio
+async def test_sync_background_mode_returns_started(client_a, db_session, mock_account, monkeypatch):
+    """POST /ads-accounts/{id}/sync?background=true returns immediately and runs sync via background task."""
+    import app.routers.ads_accounts as ads_accounts_router
+
+    called = {}
+
+    async def fake_bg_sync(account_id: int, force: bool, days_back: int):
+        called["args"] = (account_id, force, days_back)
+
+    monkeypatch.setattr(ads_accounts_router, "_run_background_sync", fake_bg_sync)
+    mock_account.sync_status = "idle"
+    mock_account.last_synced_at = None
+    await db_session.commit()
+
+    resp = await client_a.post(f"/ads-accounts/{mock_account.id}/sync?background=true")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "started"
+    assert body["sync_status"] == "syncing"
+
+    # Let scheduled asyncio task execute
+    await asyncio.sleep(0)
+    assert called["args"] == (mock_account.id, False, 30)
+
+
+@pytest.mark.asyncio
+async def test_report_425_duplicate_reuses_existing_report_id(db_session, mock_account, monkeypatch):
+    """Amazon 425 duplicate report response reuses the existing reportId for polling."""
+    provider = AmazonAdsProvider(db_session)
+    monkeypatch.setattr(provider, "get_access_token", AsyncMock(return_value="mock_access_token"))
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(return_value=None))
+
+    sample_rows = [
+        {
+            "campaignId": "c_dup_1",
+            "date": "2026-12-20",
+            "impressions": 100,
+            "clicks": 5,
+            "cost": 12.5,
+            "purchases7d": 1,
+            "sales7d": 99.0,
+        }
+    ]
+    gz_bytes = gzip.compress(json.dumps(sample_rows).encode("utf-8"))
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/reporting/reports") and request.method == "POST":
+            return httpx.Response(
+                425,
+                json={"code": "425", "detail": "The Request is a duplicate of : rep_dup_999"},
+            )
+        elif "/reporting/reports/rep_dup_999" in path:
+            return httpx.Response(
+                200,
+                json={
+                    "reportId": "rep_dup_999",
+                    "status": "COMPLETED",
+                    "url": "https://mock-s3.amazon.com/rep_dup_999.gz",
+                },
+            )
+        elif "mock-s3.amazon.com" in str(request.url):
+            return httpx.Response(200, content=gz_bytes)
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(mock_handler)
+    monkeypatch.setattr(httpx, "AsyncClient", make_mock_client_factory(transport))
+
+    today = date.today()
+    records = await provider.request_and_download_report(
+        mock_account, start_date=today - timedelta(days=5), end_date=today - timedelta(days=1)
+    )
+    assert len(records) == 1
+    assert records[0]["campaignId"] == "c_dup_1"
+

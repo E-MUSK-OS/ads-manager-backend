@@ -2,6 +2,7 @@ import asyncio
 import gzip
 import json
 import logging
+import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -29,9 +30,9 @@ logger = logging.getLogger(__name__)
 # TODO(verify against official Amazon Ads API docs: max window 31 days, max lookback 95 days)
 MAX_REPORT_WINDOW_DAYS = 31
 MAX_REPORT_LOOKBACK_DAYS = 95
-REPORT_POLL_TIMEOUT_SECONDS = 45
+REPORT_POLL_TIMEOUT_SECONDS = 300
 SYNC_COOLDOWN_SECONDS = 300  # 5 minutes cooldown per account
-SYNC_STALE_LOCK_SECONDS = 180  # Clear stale 'syncing' locks after 3 minutes
+SYNC_STALE_LOCK_SECONDS = 360  # Clear stale 'syncing' locks after 6 minutes
 
 
 def ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -426,6 +427,9 @@ class AmazonAdsProvider(AdsProvider):
 
             portfolio_name = rec.get("portfolioName") or rec.get("portfolioId")
 
+            site_raw = str(rec.get("site") or rec.get("siteType") or "").upper()
+            site_val = "AMAZON_BUSINESS" if site_raw == "AMAZON_BUSINESS" else "AMAZON_AND_BEYOND"
+
             campaign = existing_map.get(amazon_campaign_id)
             if campaign:
                 campaign.name = name
@@ -454,7 +458,7 @@ class AmazonAdsProvider(AdsProvider):
                     delivery_status=delivery_status,
                     targeting_type=targeting_type,
                     campaign_type="SPONSORED_PRODUCTS",
-                    site=(account.marketplace or "IN").upper(),
+                    site=site_val,
                     daily_budget=daily_budget,
                     start_date=start_date,
                     end_date=end_date,
@@ -609,14 +613,31 @@ class AmazonAdsProvider(AdsProvider):
                 content_type="application/vnd.createasyncreportrequest.v3+json",
                 accept="application/vnd.createasyncreportrequest.v3+json",
             )
-            if create_resp.status_code not in (200, 202):
-                logger.error("Failed to create report for window %s-%s: %s", chunk_start, chunk_end, create_resp.text)
-                create_resp.raise_for_status()
-
-            report_meta = create_resp.json()
-            report_id = report_meta.get("reportId")
+            report_id: Optional[str] = None
+            if create_resp.status_code == 425:
+                try:
+                    dup_body = create_resp.json()
+                except Exception:
+                    dup_body = {}
+                dup_detail = str(dup_body.get("detail") or create_resp.text)
+                match = re.search(r"duplicate of\s*:\s*([A-Za-z0-9._-]+)", dup_detail, re.IGNORECASE)
+                report_id = dup_body.get("reportId") or (match.group(1) if match else None)
+                if report_id:
+                    logger.info(
+                        "Amazon returned 425 duplicate report for window %s-%s; reusing report_id=%s",
+                        chunk_start,
+                        chunk_end,
+                        report_id,
+                    )
             if not report_id:
-                raise ValueError("Amazon reporting API did not return a reportId")
+                if create_resp.status_code not in (200, 202):
+                    logger.error("Failed to create report for window %s-%s: %s", chunk_start, chunk_end, create_resp.text)
+                    create_resp.raise_for_status()
+
+                report_meta = create_resp.json()
+                report_id = report_meta.get("reportId")
+                if not report_id:
+                    raise ValueError("Amazon reporting API did not return a reportId")
 
             # Poll for completion with exponential backoff up to REPORT_POLL_TIMEOUT_SECONDS
             poll_start = datetime.now(timezone.utc)
@@ -624,7 +645,7 @@ class AmazonAdsProvider(AdsProvider):
             attempt = 0
 
             while (datetime.now(timezone.utc) - poll_start).total_seconds() < REPORT_POLL_TIMEOUT_SECONDS:
-                poll_delay = min(2.0 + (attempt * 1.5), 10.0)
+                poll_delay = min(3.0 + (attempt * 2.0), 15.0)
                 await asyncio.sleep(poll_delay)
                 attempt += 1
 
@@ -634,7 +655,16 @@ class AmazonAdsProvider(AdsProvider):
                     path=f"/reporting/reports/{report_id}",
                     accept="application/json",
                 )
-                if poll_resp.status_code != 200:
+                if poll_resp.status_code == 404:
+                    logger.error("Report %s not found (404): %s", report_id, poll_resp.text[:200])
+                    raise HTTPException(status_code=502, detail=f"Amazon reporting error: report {report_id} not found")
+                if poll_resp.status_code not in (200, 202):
+                    logger.warning(
+                        "Report %s poll HTTP %s: %s",
+                        report_id,
+                        poll_resp.status_code,
+                        poll_resp.text[:200],
+                    )
                     continue
 
                 poll_data = poll_resp.json()

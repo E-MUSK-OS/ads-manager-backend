@@ -1,5 +1,6 @@
 from typing import Optional
 from datetime import datetime, timezone, timedelta
+import asyncio
 import secrets
 import logging
 import urllib.parse
@@ -11,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from pydantic import BaseModel
 
-from app.database import get_db
+from app.database import AsyncSessionLocal, get_db
 from app.dependencies import get_current_user, assert_owned_account
 from app.models.user import User
 from app.models.ads_account import AdsAccount
@@ -22,6 +23,12 @@ from app.schemas.ads_account import (
     LWACallbackRequest,
 )
 from app.providers.ads.factory import get_ads_provider
+from app.providers.ads.amazon_provider import (
+    AmazonAdsProvider,
+    SYNC_COOLDOWN_SECONDS,
+    SYNC_STALE_LOCK_SECONDS,
+    ensure_utc,
+)
 from app.core.marketplace_rules import MARKETPLACE_RULES, marketplace_or_in
 from app.config import settings
 from app.core.crypto import encrypt
@@ -73,11 +80,31 @@ async def get_account_rules(
     return marketplace_or_in(account.marketplace)
 
 
+async def _run_background_sync(account_id: int, force: bool, days_back: int) -> None:
+    """Run live Amazon sync in a dedicated background DB session."""
+    async with AsyncSessionLocal() as bg_db:
+        try:
+            res = await bg_db.execute(select(AdsAccount).where(AdsAccount.id == account_id))
+            bg_account = res.scalars().first()
+            if not bg_account:
+                return
+            bg_provider = get_ads_provider(bg_db, bg_account)
+            await bg_provider.sync_account_data(bg_account.id, days_back=days_back, force=force)
+            try:
+                from app.recommendations.engine import run_engine
+                await run_engine(bg_db, bg_account, trigger="sync")
+            except Exception as e:
+                logger.warning("Failed to run recommendations on background sync: %s", e)
+        except Exception as exc:
+            logger.error("Background sync failed for account %s: %s", account_id, exc)
+
+
 @router.post("/{account_id}/sync")
 async def sync_account(
     account_id: int,
     force: bool = False,
     days_back: int = 30,
+    background: bool = False,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -99,6 +126,44 @@ async def sync_account(
             "message": "Demo test@gmail.com account uses seeded mock data.",
         }
     provider = get_ads_provider(db, account)
+    if background and isinstance(provider, AmazonAdsProvider):
+        now = datetime.now(timezone.utc)
+        if account.sync_status == "syncing" and not force:
+            recent_run_res = await db.execute(
+                select(SyncRun)
+                .where(SyncRun.ads_account_id == account.id, SyncRun.status == "running")
+                .order_by(SyncRun.started_at.desc())
+            )
+            active_run = recent_run_res.scalars().first()
+            active_started = ensure_utc(active_run.started_at) if active_run else None
+            if (
+                not active_run
+                or (active_started and (now - active_started).total_seconds() < SYNC_STALE_LOCK_SECONDS)
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="A synchronization is already running for this account. Please wait for it to complete.",
+                )
+        last_synced = ensure_utc(account.last_synced_at)
+        if not force and last_synced:
+            elapsed = (now - last_synced).total_seconds()
+            if elapsed < SYNC_COOLDOWN_SECONDS:
+                remaining = int(SYNC_COOLDOWN_SECONDS - elapsed)
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"Sync cooldown active. Please wait {remaining} seconds before syncing again.",
+                )
+        account.sync_status = "syncing"
+        await db.commit()
+        asyncio.create_task(_run_background_sync(account.id, force=force, days_back=days_back))
+        return {
+            "ok": True,
+            "status": "started",
+            "sync_status": "syncing",
+            "account_id": account.id,
+            "message": "Synchronization started in background.",
+        }
+
     try:
         res = await provider.sync_account_data(account.id, days_back=days_back, force=force)
     except NotImplementedError:

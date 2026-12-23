@@ -291,7 +291,7 @@ class CampaignWizardIn(BaseModel):
     placement_rest_pct: int = 0
     placement_product_page_pct: int = 0
     portfolio_name: Optional[str] = None
-    site: Optional[str] = "IN"
+    site: Optional[str] = "AMAZON_AND_BEYOND"
     product_ids: list[int] = Field(default_factory=list)
     ad_groups: list[AdGroupIn] = Field(default_factory=list)
     negative_keywords: list[NegativeKeywordIn] = Field(default_factory=list)
