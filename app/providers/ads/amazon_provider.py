@@ -117,8 +117,8 @@ def split_metrics_to_placements(
 
 
 class AmazonAdsProvider(AdsProvider):
-    # In-memory access token cache: account_id -> (access_token, expires_at)
-    _access_token_cache: dict[int, tuple[str, datetime]] = {}
+    # In-memory access token cache keyed by (account_id, profile_id, encrypted_refresh_token)
+    _access_token_cache: dict[tuple[int, str, str], tuple[str, datetime]] = {}
 
     def __init__(self, db: AsyncSession):
         self.db = db
@@ -132,9 +132,10 @@ class AmazonAdsProvider(AdsProvider):
             raise ValueError(f"Account {account.id} has no encrypted refresh token configured.")
 
         now = datetime.now(timezone.utc)
+        cache_key = (account.id, str(account.profile_id or ""), account.refresh_token_encrypted)
 
         # Check in-memory cache with a 5-minute safety buffer
-        cached = self._access_token_cache.get(account.id)
+        cached = self._access_token_cache.get(cache_key)
         if cached:
             cached_token, cached_expires_at = cached
             if cached_expires_at > now + timedelta(minutes=5):
@@ -152,8 +153,8 @@ class AmazonAdsProvider(AdsProvider):
             logger.error("Failed to decrypt refresh token for ads account %s", account.id)
             raise ValueError("Failed to decrypt stored Amazon refresh token") from e
 
-        # Exchange refresh token for new access token at LWA token URL
-        token_url = settings.lwa_token_url
+        # Exchange refresh token for new access token at LWA token URL for account region
+        token_url = settings.lwa_token_url_for(account.region)
         data = {
             "grant_type": "refresh_token",
             "refresh_token": plain_refresh_token,
@@ -209,7 +210,8 @@ class AmazonAdsProvider(AdsProvider):
         if "refresh_token" in token_data and token_data["refresh_token"]:
             account.refresh_token_encrypted = encrypt(token_data["refresh_token"])
 
-        self._access_token_cache[account.id] = (access_token, new_expires_at)
+        updated_cache_key = (account.id, str(account.profile_id or ""), account.refresh_token_encrypted)
+        self._access_token_cache[updated_cache_key] = (access_token, new_expires_at)
         if self.db.in_nested_transaction():
             await self.db.flush()
         else:
@@ -235,7 +237,7 @@ class AmazonAdsProvider(AdsProvider):
         and safe token handling (never logging sensitive credentials).
         """
         access_token = await self.get_access_token(account)
-        base_url = settings.ads_api_base_url.rstrip("/")
+        base_url = settings.ads_api_base_url_for(account.region).rstrip("/")
         url = f"{base_url}/{path.lstrip('/')}"
 
         headers = {
@@ -443,7 +445,7 @@ class AmazonAdsProvider(AdsProvider):
                     delivery_status=delivery_status,
                     targeting_type=targeting_type,
                     campaign_type="SPONSORED_PRODUCTS",
-                    site="IN",
+                    site=(account.marketplace or "IN").upper(),
                     daily_budget=daily_budget,
                     start_date=start_date,
                     end_date=end_date,

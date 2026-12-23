@@ -197,7 +197,7 @@ async def main():
                 amazon_account_name="bruhhh Amazon Ads",
                 connection_status="connected",
                 is_active=True,
-                is_mock=False,
+                is_mock=True,
                 sync_status="idle",
                 last_synced_at=datetime.now(timezone.utc),
             )
@@ -209,6 +209,7 @@ async def main():
             print(f"AdsAccount exists with ID {account.id}. Ensuring connected status and fresh last_synced_at...")
             account.connection_status = "connected"
             account.is_active = True
+            account.is_mock = True
             account.last_synced_at = datetime.now(timezone.utc)
             account.sync_status = "idle"
             await db.commit()

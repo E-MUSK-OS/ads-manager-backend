@@ -48,11 +48,17 @@ async def list_accounts(
     current_user: User = Depends(get_current_user)
 ):
     stmt = select(AdsAccount).where(AdsAccount.user_id == current_user.id)
+    if (
+        settings.ENVIRONMENT.lower() == "production"
+        and (current_user.email or "").strip().lower() != "test@gmail.com"
+    ):
+        stmt = stmt.where(AdsAccount.is_mock == False)
     if not include_inactive:
         stmt = stmt.where(
             AdsAccount.is_active == True,
             AdsAccount.connection_status == "connected",
         )
+    stmt = stmt.order_by(AdsAccount.id.asc())
     result = await db.execute(stmt)
     return result.scalars().all()
 
@@ -81,6 +87,17 @@ async def sync_account(
             status_code=400,
             detail="Cannot sync an inactive or disconnected ads account.",
         )
+    if (
+        (current_user.email or "").strip().lower() == "test@gmail.com"
+        and account.is_mock
+        and not account.refresh_token_encrypted
+    ):
+        return {
+            "status": "ok",
+            "account_id": account.id,
+            "campaigns_synced": 0,
+            "message": "Demo test@gmail.com account uses seeded mock data.",
+        }
     provider = get_ads_provider(db, account)
     try:
         res = await provider.sync_account_data(account.id, days_back=days_back, force=force)
@@ -340,7 +357,6 @@ async def handle_amazon_callback(
             acc.is_mock = False
             acc.is_active = True
             acc.connection_status = "connected"
-            acc.last_synced_at = now
         else:
             acc = AdsAccount(
                 user_id=current_user.id,
@@ -353,7 +369,7 @@ async def handle_amazon_callback(
                 is_mock=False,
                 is_active=True,
                 connection_status="connected",
-                last_synced_at=now,
+                last_synced_at=None,
             )
             db.add(acc)
         connected_accounts.append(acc)

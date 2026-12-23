@@ -176,14 +176,29 @@ async def test_connect_returns_url_and_stores_state_hash(client_a: AsyncClient, 
 
 
 @pytest.mark.asyncio
-async def test_connect_rejects_non_eu_region(client_a: AsyncClient):
-    """India is EU region only; NA/FE regions must be rejected with 400."""
-    resp = await client_a.post("/amazon-ads/connect", json={"region": "NA"})
-    assert resp.status_code == 400
-    body = resp.json()
+async def test_connect_supports_valid_regions_and_rejects_invalid(client_a: AsyncClient):
+    """Default/EU uses EU (India), NA/FE use regional LWA endpoints, and invalid regions fail with 400."""
+    resp_default = await client_a.post("/amazon-ads/connect", json={})
+    assert resp_default.status_code == 200
+    assert resp_default.json()["data"]["region"] == "EU"
+    assert "eu.account.amazon.com" in resp_default.json()["data"]["authorizationUrl"]
+
+    resp_na = await client_a.post("/amazon-ads/connect", json={"region": "NA"})
+    assert resp_na.status_code == 200
+    assert resp_na.json()["data"]["region"] == "NA"
+    assert "www.amazon.com/ap/oa" in resp_na.json()["data"]["authorizationUrl"]
+
+    resp_fe = await client_a.post("/amazon-ads/connect", json={"region": "FE"})
+    assert resp_fe.status_code == 200
+    assert resp_fe.json()["data"]["region"] == "FE"
+    assert "apac.account.amazon.com" in resp_fe.json()["data"]["authorizationUrl"]
+
+    resp_bad = await client_a.post("/amazon-ads/connect", json={"region": "XX"})
+    assert resp_bad.status_code == 400
+    body = resp_bad.json()
     assert body["success"] is False
     assert body["code"] == "VALIDATION_ERROR"
-    assert "Only EU region is supported" in body["message"]
+    assert "Unsupported Amazon Ads region" in body["message"]
 
 
 @pytest.mark.asyncio
@@ -459,16 +474,11 @@ async def test_accounts_list_and_select_own_profile(client_a: AsyncClient, db_se
 
     in_prof = next(p for p in profiles if p["countryCode"] == "IN")
     us_prof = next(p for p in profiles if p["countryCode"] == "US")
+    assert profiles[0]["countryCode"] == "IN"  # India prioritized first
     assert in_prof["isSelectable"] is True
-    assert us_prof["isSelectable"] is False
+    assert us_prof["isSelectable"] is True
 
-    # 2. Select non-IN profile is rejected
-    resp_bad = await client_a.post("/amazon-ads/accounts/select", json={"profileId": us_prof["profileId"]})
-    assert resp_bad.status_code == 400
-    assert resp_bad.json()["code"] == "VALIDATION_ERROR"
-    assert "Only India (IN) profiles" in resp_bad.json()["message"]
-
-    # 3. Select IN profile succeeds
+    # 2. Select IN profile succeeds and leaves last_synced_at=None for immediate first sync
     resp_sel = await client_a.post("/amazon-ads/accounts/select", json={"profileId": in_prof["profileId"]})
     assert resp_sel.status_code == 200
     sel_body = resp_sel.json()
@@ -476,7 +486,7 @@ async def test_accounts_list_and_select_own_profile(client_a: AsyncClient, db_se
     assert sel_body["data"]["isSelected"] is True
     assert sel_body["data"]["profileId"] == in_prof["profileId"]
 
-    # 4. Verify AdsAccount row exists and is CONNECTED
+    # 3. Verify AdsAccount row exists, is CONNECTED, and last_synced_at is None
     res = await db_session.execute(
         select(AdsAccount).where(
             AdsAccount.user_id == user_a.id,
@@ -487,6 +497,23 @@ async def test_accounts_list_and_select_own_profile(client_a: AsyncClient, db_se
     assert acc is not None
     assert acc.connection_status == "connected"
     assert acc.marketplace == "IN"
+    assert acc.region == "eu"
+    assert acc.last_synced_at is None
+
+    # 4. Select outside-country (US) profile also succeeds
+    resp_us = await client_a.post("/amazon-ads/accounts/select", json={"profileId": us_prof["profileId"]})
+    assert resp_us.status_code == 200
+    assert resp_us.json()["data"]["countryCode"] == "US"
+    res_us = await db_session.execute(
+        select(AdsAccount).where(
+            AdsAccount.user_id == user_a.id,
+            AdsAccount.profile_id == us_prof["profileId"],
+        )
+    )
+    acc_us = res_us.scalars().first()
+    assert acc_us is not None
+    assert acc_us.marketplace == "US"
+    assert acc_us.last_synced_at is None
 
 
 # ===========================================================================
@@ -778,4 +805,133 @@ async def test_reconnecting_same_profile_reactivates_same_row(client_a, db_sessi
     # Now visible in /ads-accounts list again
     list_resp3 = await client_a.get("/ads-accounts")
     assert any(a["id"] == original_id for a in list_resp3.json())
+
+
+@pytest.mark.asyncio
+async def test_outside_country_na_routes_endpoints_and_rules_without_sync_cooldown(
+    client_a: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch,
+):
+    """Outside-country (NA/US) profile routes LWA/API calls to NA endpoints and has immediate first sync."""
+    requested_urls: list[str] = []
+
+    def na_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        if "/auth/o2/token" in url:
+            return httpx.Response(200, json={"access_token": "na_access", "refresh_token": "na_refresh", "expires_in": 3600})
+        if "/v2/profiles" in url:
+            return httpx.Response(
+                200,
+                json=[{
+                    "profileId": "555666777888",
+                    "countryCode": "US",
+                    "currencyCode": "USD",
+                    "timezone": "America/Los_Angeles",
+                    "accountInfo": {"name": "US Brand Store"},
+                }],
+            )
+        if "/sp/campaigns/list" in url:
+            return httpx.Response(200, json={"campaigns": [], "nextToken": None})
+        return httpx.Response(404)
+
+    patch_mock_client(monkeypatch, httpx.MockTransport(na_handler))
+
+    # 1. Connect NA region
+    resp_conn = await client_a.post("/amazon-ads/connect", json={"region": "NA"})
+    assert resp_conn.status_code == 200
+    raw_state = parse_qs(urlparse(resp_conn.json()["data"]["authorizationUrl"]).query)["state"][0]
+
+    # 2. Callback exchanges code & lists profiles using NA endpoints
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as pub:
+        cb = await pub.get(f"/amazon-ads/callback?code=nacode&state={raw_state}", follow_redirects=False)
+    assert cb.status_code == 302
+    assert "status=success" in cb.headers["location"]
+    assert any("api.amazon.com/auth/o2/token" in u for u in requested_urls)
+    assert any("advertising-api.amazon.com/v2/profiles" in u for u in requested_urls)
+
+    # 3. Select US profile -> AdsAccount created with marketplace=US, region=na, last_synced_at=None
+    sel = await client_a.post("/amazon-ads/accounts/select", json={"profileId": "555666777888"})
+    assert sel.status_code == 200
+    assert sel.json()["data"]["region"] == "NA"
+
+    res = await db_session.execute(select(AdsAccount).where(AdsAccount.profile_id == "555666777888"))
+    acc = res.scalars().first()
+    assert acc is not None
+    assert acc.marketplace == "US"
+    assert acc.region == "na"
+    assert acc.last_synced_at is None
+
+    # 4. Account rules reflect US currency (USD / $)
+    rules_resp = await client_a.get(f"/ads-accounts/{acc.id}/rules")
+    assert rules_resp.status_code == 200
+    assert rules_resp.json()["currency"] == "USD"
+    assert rules_resp.json()["symbol"] == "$"
+
+    # 5. Provider request_api hits NA endpoints cleanly & cooldown is NOT triggered immediately after select
+    from app.providers.ads.amazon_provider import AmazonAdsProvider
+    requested_urls.clear()
+    AmazonAdsProvider._access_token_cache.clear()
+    provider = AmazonAdsProvider(db_session)
+    try:
+        api_resp = await provider.request_api(acc, "POST", "/sp/campaigns/list", json_data={"maxResults": 10})
+        assert api_resp.status_code == 200
+        assert any("api.amazon.com/auth/o2/token" in u for u in requested_urls)
+        assert any("advertising-api.amazon.com/sp/campaigns/list" in u for u in requested_urls)
+    finally:
+        AmazonAdsProvider._access_token_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_user_can_select_multiple_profiles_and_mock_isolated_to_test_user(
+    client_a: AsyncClient,
+    db_session: AsyncSession,
+    user_a: User,
+    monkeypatch,
+):
+    """1 user can connect multiple profiles simultaneously, and non-test@gmail.com users never see mock accounts in prod."""
+    transport = create_mock_transport()
+    patch_mock_client(monkeypatch, transport)
+
+    # Connect and callback
+    resp_conn = await client_a.post("/amazon-ads/connect", json={"region": "EU"})
+    raw_state = parse_qs(urlparse(resp_conn.json()["data"]["authorizationUrl"]).query)["state"][0]
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as pub:
+        await pub.get(f"/amazon-ads/callback?code={MOCK_AUTH_CODE}&state={raw_state}", follow_redirects=False)
+
+    # Select BOTH profiles at once
+    sel_resp = await client_a.post(
+        "/amazon-ads/accounts/select",
+        json={"profileIds": ["12345678901234", "98765432109876"]},
+    )
+    assert sel_resp.status_code == 200
+    assert sel_resp.json()["data"]["count"] == 2
+
+    accs_resp = await client_a.get("/ads-accounts")
+    assert accs_resp.status_code == 200
+    pids = {a["profile_id"] for a in accs_resp.json()}
+    assert {"12345678901234", "98765432109876"}.issubset(pids)
+
+    # Disconnecting one profile keeps the other profile active and connection intact
+    disc_one = await client_a.post("/amazon-ads/disconnect", json={"profileId": "98765432109876"})
+    assert disc_one.status_code == 200
+
+    accs_after = await client_a.get("/ads-accounts")
+    pids_after = {a["profile_id"] for a in accs_after.json()}
+    assert "12345678901234" in pids_after
+    assert "98765432109876" not in pids_after
+
+    # Verify mock account isolation in production for non-test@gmail.com users
+    mock_acc = AdsAccount(user_id=user_a.id, marketplace="IN", is_mock=True, is_active=True, connection_status="connected")
+    db_session.add(mock_acc)
+    await db_session.commit()
+
+    from app.config import settings
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    accs_prod = await client_a.get("/ads-accounts")
+    assert accs_prod.status_code == 200
+    assert all(a["is_mock"] is False for a in accs_prod.json())
+
+
 

@@ -25,8 +25,9 @@ from app.dependencies import get_current_user
 from app.models.user import User
 from app.models.ads_account import AdsAccount
 from app.models.amazon_ads import AmazonOAuthState, AmazonConnection, AmazonProfile
-from app.config import settings
+from app.config import settings, AMAZON_REGIONAL_ENDPOINTS
 from app.core.crypto import encrypt, decrypt
+from app.core.marketplace_rules import marketplace_or_in
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +62,8 @@ class ConnectRequest(BaseModel):
 
 
 class SelectAccountRequest(BaseModel):
-    profileId: str
+    profileId: Optional[str] = None
+    profileIds: Optional[list[str]] = None
 
 
 class DisconnectRequest(BaseModel):
@@ -72,12 +74,11 @@ class DisconnectRequest(BaseModel):
 # Amazon Ads Helpers
 # ---------------------------------------------------------------------------
 
-async def exchange_code(code: str) -> dict[str, Any]:
+async def exchange_code(code: str, region: Optional[str] = None) -> dict[str, Any]:
     """
-    Exchange authorization code for LWA access and refresh tokens at the EU regional token URL:
-    https://api.amazon.co.uk/auth/o2/token
+    Exchange authorization code for LWA access and refresh tokens at the regional LWA token URL.
     """
-    token_url = settings.lwa_token_url
+    token_url = settings.lwa_token_url_for(region)
     client_id = settings.AMAZON_LWA_CLIENT_ID or ""
     client_secret = settings.AMAZON_LWA_CLIENT_SECRET or ""
     redirect_uri = settings.AMAZON_LWA_REDIRECT_URI or ""
@@ -147,7 +148,7 @@ async def refresh_connection_token(conn: AmazonConnection, db: AsyncSession) -> 
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as c:
         r = await c.post(
-            settings.lwa_token_url,
+            settings.lwa_token_url_for(conn.region),
             data=data,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
@@ -185,12 +186,11 @@ async def refresh_connection_token(conn: AmazonConnection, db: AsyncSession) -> 
     return access_token
 
 
-async def list_profiles(access_token: str) -> list[dict[str, Any]]:
+async def list_profiles(access_token: str, region: Optional[str] = None) -> list[dict[str, Any]]:
     """
-    Fetch advertiser profiles from Amazon Ads API:
-    https://advertising-api-eu.amazon.com/v2/profiles
+    Fetch advertiser profiles from Amazon Ads API for the specified region.
     """
-    url = f"{settings.ads_api_base_url}/v2/profiles"
+    url = f"{settings.ads_api_base_url_for(region)}/v2/profiles"
     headers = {
         "Authorization": f"Bearer {access_token}",
         "Amazon-Advertising-API-ClientId": settings.AMAZON_LWA_CLIENT_ID or "",
@@ -220,13 +220,13 @@ async def connect_amazon_ads(
     """
     req = body or ConnectRequest()
     region_str = (req.region or "EU").strip().upper()
+    region_key = region_str.lower()
 
-    # Reject non-EU regions per A3 / A4.7 / A9-Q6
-    if region_str != "EU":
+    if region_key not in AMAZON_REGIONAL_ENDPOINTS:
         raise AmazonAdsException(
             status_code=400,
             code="VALIDATION_ERROR",
-            message="Only EU region is supported for India",
+            message="Unsupported Amazon Ads region. Allowed values: EU, NA, FE",
         )
 
     # Lazy cleanup of states older than 24 hours (A7 rule: only state table deletion allowed)
@@ -240,7 +240,7 @@ async def connect_amazon_ads(
 
     oauth_state = AmazonOAuthState(
         user_id=current_user.id,
-        region="eu",
+        region=region_key,
         state_hash=state_hash,
         expires_at=expires_at,
     )
@@ -248,9 +248,9 @@ async def connect_amazon_ads(
     await db.commit()
 
     # Log at most first 6 characters of the SHA-256 state hash (A1.1)
-    logger.info("Created Amazon OAuth state hash %s... for user_id=%s", state_hash[:6], current_user.id)
+    logger.info("Created Amazon OAuth state hash %s... for user_id=%s region=%s", state_hash[:6], current_user.id, region_str)
 
-    # Build Amazon LWA authorization URL (https://eu.account.amazon.com/ap/oa)
+    # Build Amazon LWA authorization URL for the chosen region (defaults to EU for India)
     params = {
         "client_id": settings.AMAZON_LWA_CLIENT_ID or "",
         "scope": settings.AMAZON_LWA_SCOPE,
@@ -258,14 +258,14 @@ async def connect_amazon_ads(
         "redirect_uri": settings.AMAZON_LWA_REDIRECT_URI or "",
         "state": raw_state,
     }
-    authorization_url = f"{settings.lwa_authorize_url}?{urllib.parse.urlencode(params)}"
+    authorization_url = f"{settings.lwa_authorize_url_for(region_key)}?{urllib.parse.urlencode(params)}"
 
     return {
         "success": True,
         "message": "Authorization URL generated successfully",
         "data": {
             "authorizationUrl": authorization_url,
-            "region": "EU",
+            "region": region_str,
         },
     }
 
@@ -334,9 +334,9 @@ async def amazon_ads_callback(
     await db.commit()
     logger.info("Marked OAuth state used: hash_prefix=%s for user_id=%s", state_hash_prefix, oauth_state.user_id)
 
-    # Step 5: Exchange code at token endpoint
+    # Step 5: Exchange code at regional token endpoint
     try:
-        token_data = await exchange_code(code)
+        token_data = await exchange_code(code, region=oauth_state.region)
     except Exception as exc:
         logger.error(
             "OAuth token exchange failed for state hash_prefix=%s: %s",
@@ -383,7 +383,7 @@ async def amazon_ads_callback(
 
     # Step 7: Call GET /v2/profiles and store advertiser profiles
     try:
-        profiles_list = await list_profiles(access_token)
+        profiles_list = await list_profiles(access_token, region=oauth_state.region)
     except Exception as exc:
         logger.error(
             "Failed to fetch Amazon profiles during OAuth callback for conn_id=%s: %s",
@@ -403,9 +403,10 @@ async def amazon_ads_callback(
         p_id = str(p.get("profileId"))
         acc_info = p.get("accountInfo") or {}
         acc_name = acc_info.get("name") or p.get("accountName") or p.get("name") or f"Profile {p_id}"
-        country = p.get("countryCode") or "IN"
-        currency = p.get("currencyCode") or "INR"
-        tz = p.get("timezone") or "Asia/Kolkata"
+        country = (p.get("countryCode") or "IN").upper()
+        m_rules = marketplace_or_in(country)
+        currency = p.get("currencyCode") or m_rules["currency_code"]
+        tz = p.get("timezone") or m_rules["timezone"]
 
         res = await db.execute(
             select(AmazonProfile).where(
@@ -442,22 +443,27 @@ async def amazon_ads_callback(
 @router.get("/accounts")
 async def list_amazon_accounts(
     refresh: bool = Query(False),
+    region: Optional[str] = Query(None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """
     A4.3 GET /amazon-ads/accounts
-    Lists user's Amazon advertiser profiles.
-    Only profiles whose countryCode is 'IN' are marked selectable.
+    Lists user's Amazon advertiser profiles across active regional connections.
+    India (IN) profiles are prioritized first, and all valid marketplace profiles are selectable.
     """
-    res = await db.execute(
-        select(AmazonConnection).where(
-            AmazonConnection.user_id == current_user.id,
-            AmazonConnection.region == "eu",
-        )
+    stmt = select(AmazonConnection).where(
+        AmazonConnection.user_id == current_user.id,
+        AmazonConnection.status != "NOT_CONNECTED",
+        AmazonConnection.refresh_token_encrypted.isnot(None),
     )
-    conn = res.scalars().first()
-    if not conn or conn.status == "NOT_CONNECTED" or not conn.refresh_token_encrypted:
+    if region:
+        stmt = stmt.where(AmazonConnection.region == region.strip().lower())
+    stmt = stmt.order_by(AmazonConnection.connected_at.desc())
+
+    res = await db.execute(stmt)
+    conns = res.scalars().all()
+    if not conns:
         raise AmazonAdsException(
             status_code=409,
             code="NOT_CONNECTED",
@@ -466,58 +472,78 @@ async def list_amazon_accounts(
 
     # Refresh profiles from Amazon if requested
     if refresh:
-        access_token = await refresh_connection_token(conn, db)
-        try:
-            profiles_list = await list_profiles(access_token)
-            for p in profiles_list:
-                p_id = str(p.get("profileId"))
-                acc_info = p.get("accountInfo") or {}
-                acc_name = acc_info.get("name") or p.get("accountName") or p.get("name") or f"Profile {p_id}"
-                country = p.get("countryCode") or "IN"
-                currency = p.get("currencyCode") or "INR"
-                tz = p.get("timezone") or "Asia/Kolkata"
+        for conn in conns:
+            access_token = await refresh_connection_token(conn, db)
+            try:
+                profiles_list = await list_profiles(access_token, region=conn.region)
+                for p in profiles_list:
+                    p_id = str(p.get("profileId"))
+                    acc_info = p.get("accountInfo") or {}
+                    acc_name = acc_info.get("name") or p.get("accountName") or p.get("name") or f"Profile {p_id}"
+                    country = (p.get("countryCode") or "IN").upper()
+                    m_rules = marketplace_or_in(country)
+                    currency = p.get("currencyCode") or m_rules["currency_code"]
+                    tz = p.get("timezone") or m_rules["timezone"]
 
-                res = await db.execute(
-                    select(AmazonProfile).where(
-                        AmazonProfile.connection_id == conn.id,
-                        AmazonProfile.profile_id == p_id,
+                    res = await db.execute(
+                        select(AmazonProfile).where(
+                            AmazonProfile.connection_id == conn.id,
+                            AmazonProfile.profile_id == p_id,
+                        )
                     )
+                    prof_obj = res.scalars().first()
+                    if prof_obj:
+                        prof_obj.account_name = acc_name
+                        prof_obj.country_code = country
+                        prof_obj.currency_code = currency
+                        prof_obj.timezone = tz
+                    else:
+                        prof_obj = AmazonProfile(
+                            connection_id=conn.id,
+                            profile_id=p_id,
+                            account_name=acc_name,
+                            country_code=country,
+                            currency_code=currency,
+                            timezone=tz,
+                            is_selected=False,
+                        )
+                        db.add(prof_obj)
+                if conn.status == "PENDING_PROFILES":
+                    conn.status = "CONNECTED"
+                    conn.last_error = None
+                await db.commit()
+            except AmazonAdsException:
+                raise
+            except Exception as exc:
+                logger.error("Failed to refresh advertiser profiles from Amazon: %s", type(exc).__name__)
+                raise AmazonAdsException(
+                    status_code=502,
+                    code="AMAZON_API_ERROR",
+                    message="Failed to refresh advertiser profiles from Amazon",
                 )
-                prof_obj = res.scalars().first()
-                if prof_obj:
-                    prof_obj.account_name = acc_name
-                    prof_obj.country_code = country
-                    prof_obj.currency_code = currency
-                    prof_obj.timezone = tz
-                else:
-                    prof_obj = AmazonProfile(
-                        connection_id=conn.id,
-                        profile_id=p_id,
-                        account_name=acc_name,
-                        country_code=country,
-                        currency_code=currency,
-                        timezone=tz,
-                        is_selected=False,
-                    )
-                    db.add(prof_obj)
-            if conn.status == "PENDING_PROFILES":
-                conn.status = "CONNECTED"
-                conn.last_error = None
-            await db.commit()
-        except AmazonAdsException:
-            raise
-        except Exception as exc:
-            logger.error("Failed to refresh advertiser profiles from Amazon: %s", type(exc).__name__)
-            raise AmazonAdsException(
-                status_code=502,
-                code="AMAZON_API_ERROR",
-                message="Failed to refresh advertiser profiles from Amazon",
-            )
 
+    conn_region_by_id = {c.id: (c.region or "eu").upper() for c in conns}
     res = await db.execute(
-        select(AmazonProfile).where(AmazonProfile.connection_id == conn.id)
+        select(AmazonProfile).where(AmazonProfile.connection_id.in_(list(conn_region_by_id.keys())))
     )
     profiles = res.scalars().all()
+
+    active_accs_res = await db.execute(
+        select(AdsAccount).where(
+            AdsAccount.user_id == current_user.id,
+            AdsAccount.is_active == True,
+            AdsAccount.connection_status == "connected",
+        )
+    )
+    active_profile_ids = {str(a.profile_id) for a in active_accs_res.scalars().all() if a.profile_id}
+
+    profiles.sort(
+        key=lambda p: (
+            0 if (p.country_code or "").upper() == "IN" else 1,
+            0 if (p.is_selected or p.profile_id in active_profile_ids) else 1,
+            (p.account_name or "").lower(),
+        )
+    )
 
     profiles_data = [
         {
@@ -527,8 +553,9 @@ async def list_amazon_accounts(
             "currencyCode": p.currency_code,
             "timezone": p.timezone,
             "marketplace": p.country_code,
-            "isSelected": p.is_selected,
-            "isSelectable": (p.country_code.upper() == "IN"),
+            "region": conn_region_by_id.get(p.connection_id, "EU"),
+            "isSelected": bool(p.is_selected or p.profile_id in active_profile_ids),
+            "isSelectable": True,
         }
         for p in profiles
     ]
@@ -557,66 +584,76 @@ async def select_amazon_account(
 ):
     """
     A4.4 POST /amazon-ads/accounts/select
-    Verifies profile ownership under the user's connection, validates India marketplace,
-    and updates or creates the active AdsAccount.
+    Verifies profile ownership under the user's connection(s) and activates one or multiple
+    selected Amazon Advertising profiles as AdsAccount rows.
     """
-    if not req.profileId or not str(req.profileId).strip():
+    requested_ids: list[str] = []
+    if req.profileIds:
+        for pid in req.profileIds:
+            pid_s = str(pid or "").strip()
+            if pid_s and pid_s not in requested_ids:
+                requested_ids.append(pid_s)
+    if req.profileId and str(req.profileId).strip():
+        pid_s = str(req.profileId).strip()
+        if pid_s not in requested_ids:
+            requested_ids.insert(0, pid_s)
+
+    if not requested_ids:
         raise AmazonAdsException(
             status_code=400,
             code="VALIDATION_ERROR",
             message="profileId is required",
         )
 
-    profile_id_str = str(req.profileId).strip()
-
-    # Verify user connection exists
+    # Verify user has at least one active connection
     res = await db.execute(
         select(AmazonConnection).where(
             AmazonConnection.user_id == current_user.id,
             AmazonConnection.status != "NOT_CONNECTED",
+            AmazonConnection.refresh_token_encrypted.isnot(None),
         )
     )
-    conn = res.scalars().first()
-    if not conn or not conn.refresh_token_encrypted:
+    conns = res.scalars().all()
+    if not conns:
         raise AmazonAdsException(
             status_code=409,
             code="NOT_CONNECTED",
             message="No connected Amazon Ads account found",
         )
 
-    # Check profile ownership
+    conn_by_id = {c.id: c for c in conns}
+
+    # Check profile ownership for all requested profiles
     res = await db.execute(
-        select(AmazonProfile).where(AmazonProfile.profile_id == profile_id_str)
+        select(AmazonProfile).where(AmazonProfile.profile_id.in_(requested_ids))
     )
-    matching_profiles = res.scalars().all()
+    all_matching = res.scalars().all()
+    matching_by_pid: dict[str, list[AmazonProfile]] = {}
+    for mp in all_matching:
+        matching_by_pid.setdefault(mp.profile_id, []).append(mp)
 
-    profile = next((p for p in matching_profiles if p.connection_id == conn.id), None)
-    if not profile:
-        if matching_profiles:
-            # Profile exists in system but belongs to another user's connection
+    selected_profiles: list[AmazonProfile] = []
+    for pid_str in requested_ids:
+        matches = matching_by_pid.get(pid_str, [])
+        owned = next((p for p in matches if p.connection_id in conn_by_id), None)
+        if not owned:
+            if matches:
+                raise AmazonAdsException(
+                    status_code=403,
+                    code="PROFILE_NOT_OWNED",
+                    message="You do not have access to this profile",
+                )
             raise AmazonAdsException(
-                status_code=403,
-                code="PROFILE_NOT_OWNED",
-                message="You do not have access to this profile",
+                status_code=400,
+                code="VALIDATION_ERROR",
+                message="Profile not found in your connection",
             )
-        raise AmazonAdsException(
-            status_code=400,
-            code="VALIDATION_ERROR",
-            message="Profile not found in your connection",
-        )
+        selected_profiles.append(owned)
 
-    # Enforce India only per A4.3 / A9-Q3
-    if profile.country_code.upper() != "IN":
-        raise AmazonAdsException(
-            status_code=400,
-            code="VALIDATION_ERROR",
-            message="Only India (IN) profiles can be selected",
-        )
-
-    # Check if this profile is already linked to another user in ads_accounts
+    # Check none of these profiles belong to another user in ads_accounts
     res = await db.execute(
         select(AdsAccount).where(
-            AdsAccount.profile_id == profile.profile_id,
+            AdsAccount.profile_id.in_(requested_ids),
             AdsAccount.user_id != current_user.id,
         )
     )
@@ -627,60 +664,82 @@ async def select_amazon_account(
             message="This Amazon Ads profile is already connected to another user",
         )
 
-    # Update selection status on connection profiles
+    # Upsert AdsAccount rows (preserving existing active accounts so 1 user can hold multiple profiles)
     res = await db.execute(
-        select(AmazonProfile).where(AmazonProfile.connection_id == conn.id)
+        select(AdsAccount).where(AdsAccount.user_id == current_user.id)
+    )
+    existing_by_pid = {a.profile_id: a for a in res.scalars().all() if a.profile_id}
+
+    touched_conn_ids = {p.connection_id for p in selected_profiles}
+    selected_data: list[dict[str, Any]] = []
+
+    for profile in selected_profiles:
+        owner_conn = conn_by_id[profile.connection_id]
+        owner_region = (owner_conn.region or "eu").lower()
+        marketplace_code = (profile.country_code or "IN").upper()
+
+        ads_acc = existing_by_pid.get(profile.profile_id)
+        if not ads_acc:
+            ads_acc = AdsAccount(
+                user_id=current_user.id,
+                profile_id=profile.profile_id,
+                amazon_account_name=profile.account_name,
+                marketplace=marketplace_code,
+                region=owner_region,
+                connection_status="connected",
+                refresh_token_encrypted=owner_conn.refresh_token_encrypted,
+                access_token_expires_at=owner_conn.access_token_expires_at,
+                last_synced_at=None,
+                is_mock=False,
+                is_active=True,
+            )
+            db.add(ads_acc)
+            existing_by_pid[profile.profile_id] = ads_acc
+        else:
+            ads_acc.amazon_account_name = profile.account_name
+            ads_acc.marketplace = marketplace_code
+            ads_acc.region = owner_region
+            ads_acc.connection_status = "connected"
+            ads_acc.refresh_token_encrypted = owner_conn.refresh_token_encrypted
+            ads_acc.access_token_expires_at = owner_conn.access_token_expires_at
+            ads_acc.is_active = True
+
+        selected_data.append({
+            "profileId": profile.profile_id,
+            "accountName": profile.account_name,
+            "countryCode": marketplace_code,
+            "currencyCode": profile.currency_code,
+            "timezone": profile.timezone,
+            "region": owner_region.upper(),
+            "isSelected": True,
+        })
+
+    # Keep is_selected True on every profile active in AdsAccount for this user
+    active_pids_now = {
+        pid
+        for pid, acc in existing_by_pid.items()
+        if acc.is_active and acc.connection_status == "connected"
+    }
+    res = await db.execute(
+        select(AmazonProfile).where(AmazonProfile.connection_id.in_(list(touched_conn_ids)))
     )
     for p in res.scalars().all():
-        p.is_selected = (p.id == profile.id)
-
-    # Upsert into AdsAccount so the rest of the application functions smoothly
-    res = await db.execute(
-        select(AdsAccount).where(
-            AdsAccount.user_id == current_user.id,
-            AdsAccount.profile_id == profile.profile_id,
-        )
-    )
-    ads_acc = res.scalars().first()
-    now = datetime.now(timezone.utc)
-
-    if not ads_acc:
-        ads_acc = AdsAccount(
-            user_id=current_user.id,
-            profile_id=profile.profile_id,
-            amazon_account_name=profile.account_name,
-            marketplace=profile.country_code,
-            region="eu",
-            connection_status="connected",
-            refresh_token_encrypted=conn.refresh_token_encrypted,
-            access_token_expires_at=conn.access_token_expires_at,
-            last_synced_at=now,
-            is_mock=False,
-            is_active=True,
-        )
-        db.add(ads_acc)
-    else:
-        ads_acc.amazon_account_name = profile.account_name
-        ads_acc.marketplace = profile.country_code
-        ads_acc.region = "eu"
-        ads_acc.connection_status = "connected"
-        ads_acc.refresh_token_encrypted = conn.refresh_token_encrypted
-        ads_acc.access_token_expires_at = conn.access_token_expires_at
-        ads_acc.last_synced_at = now
-        ads_acc.is_active = True
+        p.is_selected = p.profile_id in active_pids_now
 
     await db.commit()
 
+    primary = selected_data[0]
     return {
         "success": True,
-        "message": "Profile selected successfully",
+        "message": (
+            "Profile selected successfully"
+            if len(selected_data) == 1
+            else f"{len(selected_data)} profiles selected successfully"
+        ),
         "data": {
-            "profileId": profile.profile_id,
-            "accountName": profile.account_name,
-            "countryCode": profile.country_code,
-            "currencyCode": profile.currency_code,
-            "timezone": profile.timezone,
-            "isSelected": True,
+            **primary,
+            "profiles": selected_data,
+            "count": len(selected_data),
         },
     }
 
@@ -695,9 +754,13 @@ async def get_amazon_status(
     Returns connection status and selected profile metadata. Never returns any token strings.
     """
     res = await db.execute(
-        select(AmazonConnection).where(AmazonConnection.user_id == current_user.id)
+        select(AmazonConnection)
+        .where(AmazonConnection.user_id == current_user.id)
+        .order_by(AmazonConnection.connected_at.desc())
     )
-    conn = res.scalars().first()
+    conns = res.scalars().all()
+    active_conns = [c for c in conns if c.status != "NOT_CONNECTED" and c.refresh_token_encrypted]
+    conn = next((c for c in active_conns if c.status == "CONNECTED"), active_conns[0] if active_conns else (conns[0] if conns else None))
     if not conn or conn.status == "NOT_CONNECTED" or not conn.refresh_token_encrypted:
         return {
             "success": True,
@@ -750,10 +813,13 @@ async def disconnect_amazon_ads(
     req = body or DisconnectRequest()
 
     res = await db.execute(
-        select(AmazonConnection).where(AmazonConnection.user_id == current_user.id)
+        select(AmazonConnection).where(
+            AmazonConnection.user_id == current_user.id,
+            AmazonConnection.status != "NOT_CONNECTED",
+        )
     )
-    conn = res.scalars().first()
-    if not conn or conn.status == "NOT_CONNECTED":
+    conns = res.scalars().all()
+    if not conns:
         return {
             "success": True,
             "message": "Already disconnected",
@@ -769,10 +835,11 @@ async def disconnect_amazon_ads(
         req.profileId,
     )
 
+    conn_ids = [c.id for c in conns]
     if req.profileId:
         res = await db.execute(
             select(AmazonProfile).where(
-                AmazonProfile.connection_id == conn.id,
+                AmazonProfile.connection_id.in_(conn_ids),
                 AmazonProfile.profile_id == req.profileId,
             )
         )
@@ -792,24 +859,28 @@ async def disconnect_amazon_ads(
             acc.refresh_token_encrypted = None
             acc.is_active = False
 
-        # If no selected profiles remain, mark connection NOT_CONNECTED
-        res = await db.execute(
-            select(AmazonProfile).where(
-                AmazonProfile.connection_id == conn.id,
-                AmazonProfile.is_selected == True,
-            )
-        )
-        if not res.scalars().first():
+        # If no selected profiles remain on that profile's connection, mark it NOT_CONNECTED
+        if profile:
+            owner_conn = next((c for c in conns if c.id == profile.connection_id), None)
+            if owner_conn:
+                res = await db.execute(
+                    select(AmazonProfile).where(
+                        AmazonProfile.connection_id == owner_conn.id,
+                        AmazonProfile.is_selected == True,
+                    )
+                )
+                if not res.scalars().first():
+                    owner_conn.status = "NOT_CONNECTED"
+                    owner_conn.refresh_token_encrypted = None
+                    owner_conn.access_token_expires_at = None
+    else:
+        for conn in conns:
             conn.status = "NOT_CONNECTED"
             conn.refresh_token_encrypted = None
             conn.access_token_expires_at = None
-    else:
-        conn.status = "NOT_CONNECTED"
-        conn.refresh_token_encrypted = None
-        conn.access_token_expires_at = None
 
         res = await db.execute(
-            select(AmazonProfile).where(AmazonProfile.connection_id == conn.id)
+            select(AmazonProfile).where(AmazonProfile.connection_id.in_(conn_ids))
         )
         for p in res.scalars().all():
             p.is_selected = False

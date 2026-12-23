@@ -75,25 +75,34 @@ class Settings(BaseSettings):
         extra="ignore"
     )
 
+    def _endpoints_for(self, region: Optional[str] = None) -> dict[str, str]:
+        reg = (region or self.AMAZON_ADS_REGION or "eu").strip().lower()
+        return AMAZON_REGIONAL_ENDPOINTS.get(reg, AMAZON_REGIONAL_ENDPOINTS["eu"])
+
+    def ads_api_base_url_for(self, region: Optional[str] = None) -> str:
+        reg = (region or self.AMAZON_ADS_REGION or "eu").strip().lower()
+        default_reg = (self.AMAZON_ADS_REGION or "eu").strip().lower()
+        if self.AMAZON_ADS_API_BASE_URL and reg == default_reg:
+            return self.AMAZON_ADS_API_BASE_URL.rstrip("/")
+        return self._endpoints_for(reg)["ads_api_base_url"]
+
+    def lwa_authorize_url_for(self, region: Optional[str] = None) -> str:
+        return self._endpoints_for(region)["lwa_authorize_url"]
+
+    def lwa_token_url_for(self, region: Optional[str] = None) -> str:
+        return self._endpoints_for(region)["lwa_token_url"]
+
     @property
     def ads_api_base_url(self) -> str:
-        if self.AMAZON_ADS_API_BASE_URL:
-            return self.AMAZON_ADS_API_BASE_URL.rstrip("/")
-        region = self.AMAZON_ADS_REGION.lower()
-        endpoints = AMAZON_REGIONAL_ENDPOINTS.get(region, AMAZON_REGIONAL_ENDPOINTS["eu"])
-        return endpoints["ads_api_base_url"]
+        return self.ads_api_base_url_for(self.AMAZON_ADS_REGION)
 
     @property
     def lwa_authorize_url(self) -> str:
-        region = self.AMAZON_ADS_REGION.lower()
-        endpoints = AMAZON_REGIONAL_ENDPOINTS.get(region, AMAZON_REGIONAL_ENDPOINTS["eu"])
-        return endpoints["lwa_authorize_url"]
+        return self.lwa_authorize_url_for(self.AMAZON_ADS_REGION)
 
     @property
     def lwa_token_url(self) -> str:
-        region = self.AMAZON_ADS_REGION.lower()
-        endpoints = AMAZON_REGIONAL_ENDPOINTS.get(region, AMAZON_REGIONAL_ENDPOINTS["eu"])
-        return endpoints["lwa_token_url"]
+        return self.lwa_token_url_for(self.AMAZON_ADS_REGION)
 
     @property
     def supported_marketplaces(self) -> list[str]:
