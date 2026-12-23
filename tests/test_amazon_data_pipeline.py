@@ -181,6 +181,10 @@ async def test_report_polling_success(db_session, mock_account, monkeypatch):
         path = request.url.path
 
         if path.endswith("/reporting/reports") and request.method == "POST":
+            body = json.loads(request.content.decode("utf-8"))
+            cols = body.get("configuration", {}).get("columns", [])
+            assert "date" in cols and "campaignId" in cols and "sales7d" in cols
+            assert "metrics" not in body.get("configuration", {})
             return httpx.Response(200, json={"reportId": "rep_999", "status": "PENDING"})
 
         elif "/reporting/reports/rep_999" in path and request.method == "GET":
@@ -452,3 +456,21 @@ async def test_invalid_grant_sets_reauth_required(db_session, mock_account, monk
     await db_session.refresh(mock_account)
     assert mock_account.connection_status == "reauth_required"
     assert mock_account.sync_status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_sync_cancelled_clears_sync_status_lock(db_session, mock_account, monkeypatch):
+    """If client disconnect / CancelledError aborts sync_account_data, sync_status resets to 'failed' (never stuck 409)."""
+    provider = AmazonAdsProvider(db_session)
+
+    async def cancelled_fetch(account):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(provider, "fetch_sp_campaigns", cancelled_fetch)
+
+    with pytest.raises(asyncio.CancelledError):
+        await provider.sync_account_data(mock_account.id, force=True)
+
+    await db_session.refresh(mock_account)
+    assert mock_account.sync_status == "failed"
+

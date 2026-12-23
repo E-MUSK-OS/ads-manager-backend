@@ -7,7 +7,7 @@ from typing import Any, Optional
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -29,8 +29,9 @@ logger = logging.getLogger(__name__)
 # TODO(verify against official Amazon Ads API docs: max window 31 days, max lookback 95 days)
 MAX_REPORT_WINDOW_DAYS = 31
 MAX_REPORT_LOOKBACK_DAYS = 95
-REPORT_POLL_TIMEOUT_SECONDS = 120
+REPORT_POLL_TIMEOUT_SECONDS = 45
 SYNC_COOLDOWN_SECONDS = 300  # 5 minutes cooldown per account
+SYNC_STALE_LOCK_SECONDS = 180  # Clear stale 'syncing' locks after 3 minutes
 
 
 def ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -361,8 +362,8 @@ class AmazonAdsProvider(AdsProvider):
             if state not in ("ENABLED", "PAUSED", "ARCHIVED"):
                 state = "ENABLED"
 
-            extended = rec.get("extendedData", {})
-            serving_status_raw = extended.get("servingStatus", "").upper()
+            extended = rec.get("extendedData") or {}
+            serving_status_raw = str(extended.get("servingStatus") or "").upper()
             if "OUT_OF_BUDGET" in serving_status_raw:
                 delivery_status = "OUT_OF_BUDGET"
             elif "ENDED" in serving_status_raw:
@@ -374,29 +375,37 @@ class AmazonAdsProvider(AdsProvider):
             else:
                 delivery_status = "DELIVERING"
 
-            targeting_type = rec.get("targetingType", "MANUAL").upper()
+            targeting_type = str(rec.get("targetingType") or "MANUAL").upper()
             if targeting_type not in ("AUTO", "MANUAL"):
                 targeting_type = "MANUAL"
 
-            budget_obj = rec.get("budget", {})
+            budget_obj = rec.get("budget") or {}
             daily_budget = float(budget_obj.get("budget", 100.0) or 100.0)
 
-            # Dates
+            # Dates (support both YYYY-MM-DD and YYYYMMDD)
             start_date_str = rec.get("startDate")
-            try:
-                start_date = datetime.strptime(start_date_str, "%Y-%m-%d").date() if start_date_str else today
-            except ValueError:
-                start_date = today
+            start_date = today
+            if start_date_str:
+                for fmt in ("%Y-%m-%d", "%Y%m%d"):
+                    try:
+                        start_date = datetime.strptime(str(start_date_str), fmt).date()
+                        break
+                    except ValueError:
+                        pass
 
             end_date_str = rec.get("endDate")
-            try:
-                end_date = datetime.strptime(end_date_str, "%Y-%m-%d").date() if end_date_str else None
-            except ValueError:
-                end_date = None
+            end_date = None
+            if end_date_str:
+                for fmt in ("%Y-%m-%d", "%Y%m%d"):
+                    try:
+                        end_date = datetime.strptime(str(end_date_str), fmt).date()
+                        break
+                    except ValueError:
+                        pass
 
             # Bidding Strategy & Placements
-            bidding_obj = rec.get("dynamicBidding", {})
-            strategy_raw = bidding_obj.get("strategy", "DOWN_ONLY").upper()
+            bidding_obj = rec.get("dynamicBidding") or {}
+            strategy_raw = str(bidding_obj.get("strategy") or "DOWN_ONLY").upper()
             if strategy_raw in ("LEGACY_FOR_SALES", "AUTO_FOR_SALES", "DOWN_ONLY", "UP_AND_DOWN", "FIXED", "MANUAL"):
                 bidding_strategy = strategy_raw
             else:
@@ -405,7 +414,7 @@ class AmazonAdsProvider(AdsProvider):
             top_pct = 0
             pages_pct = 0
             rest_pct = 0
-            for pb in bidding_obj.get("placementBidding", []):
+            for pb in (bidding_obj.get("placementBidding") or []):
                 placement = pb.get("placement", "")
                 pct = int(pb.get("percentage", 0) or 0)
                 if placement == "PLACEMENT_TOP":
@@ -490,24 +499,36 @@ class AmazonAdsProvider(AdsProvider):
         return upserted_campaigns
 
     async def fetch_sp_ad_groups(self, account: AdsAccount, campaigns: list[Campaign]):
-        """Fetch and sync Sponsored Products ad groups."""
+        """Fetch and sync paginated Sponsored Products ad groups."""
         if not campaigns:
             return
 
-        resp = await self.request_api(
-            account=account,
-            method="POST",
-            path="/sp/adGroups/list",
-            json_data={"maxResults": 100},
-            content_type="application/vnd.spAdGroup.v3+json",
-            accept="application/vnd.spAdGroup.v3+json",
-        )
-        if resp.status_code != 200:
-            logger.warning("Failed to list SP ad groups: %s", resp.status_code)
-            return
+        ad_groups_data: list[dict[str, Any]] = []
+        next_token: Optional[str] = None
+        while True:
+            payload: dict[str, Any] = {"maxResults": 100}
+            if next_token:
+                payload["nextToken"] = next_token
+
+            resp = await self.request_api(
+                account=account,
+                method="POST",
+                path="/sp/adGroups/list",
+                json_data=payload,
+                content_type="application/vnd.spAdGroup.v3+json",
+                accept="application/vnd.spAdGroup.v3+json",
+            )
+            if resp.status_code != 200:
+                logger.warning("Failed to list SP ad groups: %s %s", resp.status_code, resp.text)
+                break
+
+            page_json = resp.json()
+            ad_groups_data.extend(page_json.get("adGroups", []))
+            next_token = page_json.get("nextToken")
+            if not next_token:
+                break
 
         camp_by_amzn_id = {c.amazon_campaign_id: c.id for c in campaigns if c.amazon_campaign_id}
-        ad_groups_data = resp.json().get("adGroups", [])
 
         for ag_rec in ad_groups_data:
             amzn_camp_id = str(ag_rec.get("campaignId"))
@@ -516,8 +537,11 @@ class AmazonAdsProvider(AdsProvider):
                 continue
 
             name = ag_rec.get("name", "Ad Group")
-            default_bid = float(ag_rec.get("defaultBid", 15.0) or 15.0)
-            state = ag_rec.get("state", "ENABLED").upper()
+            raw_bid = ag_rec.get("defaultBid")
+            if isinstance(raw_bid, dict):
+                raw_bid = raw_bid.get("amount")
+            default_bid = float(raw_bid or 15.0)
+            state = str(ag_rec.get("state") or "ENABLED").upper()
 
             existing_ag_res = await self.db.execute(
                 select(AdGroup).where(AdGroup.campaign_id == camp_id, AdGroup.name == name)
@@ -565,7 +589,8 @@ class AmazonAdsProvider(AdsProvider):
                     "timeUnit": "DAILY",
                     "format": "GZIP_JSON",
                     "groupBy": ["campaign"],
-                    "metrics": [
+                    "columns": [
+                        "date",
                         "campaignId",
                         "impressions",
                         "clicks",
@@ -772,7 +797,6 @@ class AmazonAdsProvider(AdsProvider):
 
         # 1. Concurrency Check: Only ONE sync per account at a time
         if account.sync_status == "syncing":
-            # Check if there is an active sync run started within last 10 minutes
             recent_run_res = await self.db.execute(
                 select(SyncRun)
                 .where(SyncRun.ads_account_id == ads_account_id, SyncRun.status == "running")
@@ -780,17 +804,22 @@ class AmazonAdsProvider(AdsProvider):
             )
             active_run = recent_run_res.scalars().first()
             active_started = ensure_utc(active_run.started_at) if active_run else None
-            if active_run and active_started and (now - active_started).total_seconds() < 600:
+            if (
+                not force
+                and active_run
+                and active_started
+                and (now - active_started).total_seconds() < SYNC_STALE_LOCK_SECONDS
+            ):
                 raise HTTPException(
                     status_code=409,
                     detail="A synchronization is already running for this account. Please wait for it to complete.",
                 )
             else:
-                # Stale run: mark as failed and proceed
+                # Stale or orphaned lock: mark as failed and proceed
                 if active_run:
                     active_run.status = "failed"
                     active_run.completed_at = now
-                    active_run.error_message = "Timed out after 10 minutes"
+                    active_run.error_message = "Timed out or interrupted"
                     await self.db.commit()
 
         # Cooldown check: 5 minutes between manual syncs unless force=True
@@ -821,6 +850,7 @@ class AmazonAdsProvider(AdsProvider):
         self.db.add(sync_run)
         await self.db.commit()
         await self.db.refresh(sync_run)
+        sync_run_id = sync_run.id
 
         try:
             # 2. Fetch & upsert campaigns
@@ -855,14 +885,29 @@ class AmazonAdsProvider(AdsProvider):
                 "synced_at": now_done.isoformat(),
             }
 
-        except Exception as exc:
+        except BaseException as exc:
             now_err = datetime.now(timezone.utc)
-            account.sync_status = "failed"
-            sync_run.status = "failed"
-            sync_run.completed_at = now_err
-            sync_run.error_message = str(exc)
-            await self.db.commit()
-            logger.error("Sync failed for account %s: %s", ads_account_id, exc)
+            err_msg = str(exc) or type(exc).__name__
+
+            async def _mark_failed():
+                await self.db.rollback()
+                await self.db.execute(
+                    update(AdsAccount)
+                    .where(AdsAccount.id == ads_account_id)
+                    .values(sync_status="failed")
+                )
+                await self.db.execute(
+                    update(SyncRun)
+                    .where(SyncRun.id == sync_run_id)
+                    .values(status="failed", completed_at=now_err, error_message=err_msg)
+                )
+                await self.db.commit()
+
+            try:
+                await asyncio.shield(_mark_failed())
+            except BaseException as commit_exc:
+                logger.error("Failed to record sync error status for account %s: %s", ads_account_id, commit_exc)
+            logger.error("Sync failed for account %s: %s", ads_account_id, err_msg)
             raise
 
     async def update_sp_campaign(
