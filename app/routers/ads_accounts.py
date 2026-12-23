@@ -81,7 +81,7 @@ async def get_account_rules(
 
 
 async def _run_background_sync(account_id: int, force: bool, days_back: int) -> None:
-    """Run live Amazon sync in a dedicated background DB session."""
+    """Run live Amazon sync in a dedicated background DB session (non-blocking reports)."""
     async with AsyncSessionLocal() as bg_db:
         try:
             res = await bg_db.execute(select(AdsAccount).where(AdsAccount.id == account_id))
@@ -89,7 +89,15 @@ async def _run_background_sync(account_id: int, force: bool, days_back: int) -> 
             if not bg_account:
                 return
             bg_provider = get_ads_provider(bg_db, bg_account)
-            await bg_provider.sync_account_data(bg_account.id, days_back=days_back, force=force)
+            if isinstance(bg_provider, AmazonAdsProvider):
+                await bg_provider.sync_account_data(
+                    bg_account.id,
+                    days_back=days_back,
+                    force=force,
+                    wait_for_reports=False,
+                )
+            else:
+                await bg_provider.sync_account_data(bg_account.id, days_back=days_back, force=force)
             try:
                 from app.recommendations.engine import run_engine
                 await run_engine(bg_db, bg_account, trigger="sync")
@@ -204,11 +212,17 @@ async def get_sync_status(
     )
     last_run = recent_run_res.scalars().first()
 
+    pending_items = list(getattr(last_run, "pending_reports", None) or []) if last_run else []
+    pending_count = sum(
+        1 for it in pending_items if it.get("status") in ("PENDING", "PROCESSING")
+    )
+
     return {
         "account_id": account.id,
         "sync_status": account.sync_status,
         "connection_status": account.connection_status,
         "last_synced_at": account.last_synced_at,
+        "pending_reports_count": pending_count,
         "last_run": {
             "id": last_run.id,
             "status": last_run.status,
@@ -218,7 +232,79 @@ async def get_sync_status(
             "campaigns_count": last_run.campaigns_count,
             "metrics_rows_count": last_run.metrics_rows_count,
             "error_message": last_run.error_message,
+            "pending_reports": pending_items,
         } if last_run else None
+    }
+
+
+@router.post("/{account_id}/sync/poll-pending")
+async def poll_pending_reports(
+    account_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Non-blocking check & ingestion of any awaiting Amazon Ads async reports for this account."""
+    account = await assert_owned_account(db, account_id, current_user)
+    if not account.is_active or account.connection_status != "connected":
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot poll reports for an inactive or disconnected ads account.",
+        )
+
+    runs = (
+        await db.execute(
+            select(SyncRun)
+            .where(
+                SyncRun.ads_account_id == account.id,
+                SyncRun.status == "awaiting_reports",
+                SyncRun.pending_reports.isnot(None),
+            )
+            .order_by(SyncRun.started_at.desc())
+        )
+    ).scalars().all()
+
+    if not runs:
+        return {
+            "ok": True,
+            "account_id": account.id,
+            "status": account.sync_status,
+            "pending_count": 0,
+            "ingested_rows": 0,
+            "runs_checked": 0,
+        }
+
+    provider = get_ads_provider(db, account)
+    if not isinstance(provider, AmazonAdsProvider):
+        return {
+            "ok": True,
+            "account_id": account.id,
+            "status": "completed",
+            "pending_count": 0,
+            "ingested_rows": 0,
+            "runs_checked": 0,
+        }
+
+    total_ingested = 0
+    total_pending = 0
+    for sr in runs:
+        res = await provider.poll_and_ingest_pending_reports(account, sr)
+        total_ingested += int(res.get("ingested_rows") or 0)
+        total_pending += int(res.get("pending_count") or 0)
+
+    if total_ingested > 0:
+        try:
+            from app.recommendations.engine import run_engine
+            await run_engine(db, account, trigger="sync")
+        except Exception as exc:
+            logger.warning("Failed to run recommendations after report ingestion: %s", exc)
+
+    return {
+        "ok": True,
+        "account_id": account.id,
+        "status": "completed" if total_pending == 0 else "awaiting_reports",
+        "pending_count": total_pending,
+        "ingested_rows": total_ingested,
+        "runs_checked": len(runs),
     }
 
 

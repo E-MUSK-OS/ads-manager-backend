@@ -685,6 +685,8 @@ async def select_amazon_account(
                 profile_id=profile.profile_id,
                 amazon_account_name=profile.account_name,
                 marketplace=marketplace_code,
+                currency_code=profile.currency_code,
+                timezone=profile.timezone,
                 region=owner_region,
                 connection_status="connected",
                 refresh_token_encrypted=owner_conn.refresh_token_encrypted,
@@ -698,6 +700,8 @@ async def select_amazon_account(
         else:
             ads_acc.amazon_account_name = profile.account_name
             ads_acc.marketplace = marketplace_code
+            ads_acc.currency_code = profile.currency_code
+            ads_acc.timezone = profile.timezone
             ads_acc.region = owner_region
             ads_acc.connection_status = "connected"
             ads_acc.refresh_token_encrypted = owner_conn.refresh_token_encrypted

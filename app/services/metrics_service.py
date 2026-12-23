@@ -504,6 +504,12 @@ async def get_report(
         days_in_range_after_start = max(1, (end_bound - start_bound).days + 1)
         budget_utilization = derived["spend"] / (c.daily_budget * days_in_range_after_start) if c.daily_budget else 0.0
         derived["budget_utilization"] = budget_utilization
+        derived["budget_utilization_pct"] = round(budget_utilization * 100.0, 1)
+        derived["avg_daily_spend"] = round(derived["spend"] / days_in_range_after_start, 2)
+
+        top_pct = int(c.placement_top_of_search_pct or c.placement_top_pct or 0)
+        prod_pct = int(c.placement_product_pages_pct or c.placement_product_page_pct or 0)
+        rest_pct = int(c.placement_rest_of_search_pct or c.placement_rest_pct or 0)
 
         status_label = c.state
         if c.state == "ENABLED":
@@ -528,9 +534,12 @@ async def get_report(
             "daily_budget": c.daily_budget,
             "targeting_type": c.targeting_type, "bidding_strategy": c.bidding_strategy,
             "target_acos": c.target_acos,
-            "placement_top_pct": c.placement_top_pct,
-            "placement_rest_pct": c.placement_rest_pct,
-            "placement_product_page_pct": c.placement_product_page_pct,
+            "placement_top_pct": top_pct,
+            "placement_rest_pct": rest_pct,
+            "placement_product_page_pct": prod_pct,
+            "placement_top_of_search_pct": top_pct,
+            "placement_product_pages_pct": prod_pct,
+            "placement_rest_of_search_pct": rest_pct,
             "products": products_list,
             **derived,
             "limited_by_budget": budget_utilization >= 0.9,
@@ -671,7 +680,10 @@ async def get_summary(
         "series": series,
         "totals": t_derive,
         "previous_totals": p_derive,
-        "delta_pct": delta_pct
+        "delta_pct": delta_pct,
+        "current": t_derive,
+        "previous": p_derive,
+        "deltas": compute_period_deltas(t_derive, p_derive),
     }
 
     if compare:

@@ -6,12 +6,67 @@ import logging
 logging.basicConfig(level=logging.INFO)
 
 from contextlib import asynccontextmanager
+import asyncio
+import os
 import re
 from urllib.parse import urlsplit
 
+
+async def _pending_reports_poller_loop() -> None:
+    """Periodically polls awaiting Amazon Ads reports across active accounts without blocking HTTP."""
+    from sqlalchemy import select
+    from app.database import AsyncSessionLocal
+    from app.models.ads_account import AdsAccount
+    from app.models.sync_run import SyncRun
+    from app.providers.ads.amazon_provider import AmazonAdsProvider
+
+    while True:
+        await asyncio.sleep(60)
+        try:
+            async with AsyncSessionLocal() as db:
+                runs = (
+                    await db.execute(
+                        select(SyncRun)
+                        .where(
+                            SyncRun.status == "awaiting_reports",
+                            SyncRun.pending_reports.isnot(None),
+                        )
+                        .order_by(SyncRun.started_at.desc())
+                    )
+                ).scalars().all()
+                for sr in runs:
+                    acc = (
+                        await db.execute(select(AdsAccount).where(AdsAccount.id == sr.ads_account_id))
+                    ).scalars().first()
+                    if not acc or not acc.is_active or not acc.refresh_token_encrypted:
+                        continue
+                    try:
+                        res = await AmazonAdsProvider(db).poll_and_ingest_pending_reports(acc, sr)
+                        if (res.get("ingested_rows") or 0) > 0:
+                            from app.recommendations.engine import run_engine
+                            await run_engine(db, acc, trigger="sync")
+                    except Exception as exc:
+                        logging.warning("Background report poll failed for account %s: %s", sr.ads_account_id, exc)
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logging.warning("Pending reports poller iteration error: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    yield
+    poller_task = None
+    if os.getenv("DISABLE_BG_POLLER", "").lower() not in ("1", "true", "yes") and "PYTEST_CURRENT_TEST" not in os.environ:
+        poller_task = asyncio.create_task(_pending_reports_poller_loop())
+    try:
+        yield
+    finally:
+        if poller_task is not None:
+            poller_task.cancel()
+            try:
+                await poller_task
+            except asyncio.CancelledError:
+                pass
 
 app = FastAPI(title="Amazon Ads Management Platform API", lifespan=lifespan)
 

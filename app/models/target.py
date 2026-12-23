@@ -10,6 +10,7 @@ class Target(Base):
     )
 
     id = Column(Integer, primary_key=True, index=True)
+    external_id = Column(String, index=True, nullable=True)
     campaign_id = Column(Integer, ForeignKey("campaigns.id", ondelete="CASCADE"), nullable=True, index=True)
     ad_group_id = Column(Integer, ForeignKey("ad_groups.id", ondelete="CASCADE"), nullable=False, index=True)
     

@@ -27,15 +27,21 @@ def is_consumer_enabled() -> bool:
     return val in ("1", "true", "yes", "on")
 
 
-def parse_ist_date_and_hour(time_window_str: str) -> tuple[datetime.date, int]:
+def parse_ist_date_and_hour(time_window_str: str, marketplace: str = "IN") -> tuple[datetime.date, int]:
     """
     Parse an ISO 8601 UTC time window string (e.g. '2026-11-18T05:00:00Z')
-    and convert to Asia/Kolkata (IST) date and hour (0-23).
+    and convert to the marketplace's local timezone date and hour (0-23).
     """
+    from app.core.marketplace_rules import marketplace_or_in
+    tz_name = marketplace_or_in(marketplace).get("timezone", "Asia/Kolkata")
+    try:
+        local_tz = ZoneInfo(tz_name)
+    except Exception:
+        local_tz = IST_TZ
     cleaned = time_window_str.replace("Z", "+00:00")
     utc_dt = datetime.fromisoformat(cleaned)
-    ist_dt = utc_dt.astimezone(IST_TZ)
-    return ist_dt.date(), ist_dt.hour
+    local_dt = utc_dt.astimezone(local_tz)
+    return local_dt.date(), local_dt.hour
 
 
 async def process_stream_record(
@@ -54,14 +60,12 @@ async def process_stream_record(
         logger.warning("AMS record missing time_window_start: %s", record)
         return None
 
-    metric_date, metric_hour = parse_ist_date_and_hour(time_window_start)
-
     # Resolve Amazon Campaign ID
     amzn_camp_id = str(record.get("campaign_id") or record.get("campaignId") or "")
 
     # Look up Campaign in local database
     c_query = select(Campaign).where(
-        (Campaign.amazon_campaign_id == amzn_camp_id) | (Campaign.id == amzn_camp_id if amzn_camp_id.isdigit() else False)
+        (Campaign.amazon_campaign_id == amzn_camp_id) | (Campaign.id == int(amzn_camp_id) if amzn_camp_id.isdigit() else False)
     )
     if account_id:
         c_query = c_query.where(Campaign.ads_account_id == account_id)
@@ -72,6 +76,11 @@ async def process_stream_record(
         return None
 
     actual_account_id = campaign.ads_account_id
+    acc_obj = (await db.execute(select(AdsAccount).where(AdsAccount.id == actual_account_id))).scalars().first()
+    metric_date, metric_hour = parse_ist_date_and_hour(
+        time_window_start,
+        marketplace=(acc_obj.marketplace if acc_obj else "IN"),
+    )
 
     # Find existing row for (account, campaign, date, hour)
     m_query = select(CampaignHourlyMetric).where(

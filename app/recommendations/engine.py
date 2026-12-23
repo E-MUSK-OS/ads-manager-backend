@@ -312,14 +312,21 @@ def build_funnel_summary(
     date_label = funnel.get("date_window", {}).get("label", "")
     eval_iso = funnel.get("evaluated_at")
 
+    tz_name = str(funnel.get("timezone") or "Asia/Kolkata")
+    tz_label = "IST" if tz_name == "Asia/Kolkata" else tz_name.split("/")[-1].replace("_", " ")
+    try:
+        target_tz = ZoneInfo(tz_name)
+    except Exception:
+        target_tz = ZoneInfo("Asia/Kolkata")
+
     if eval_iso:
         try:
             eval_dt = datetime.fromisoformat(eval_iso)
-            eval_str = eval_dt.astimezone(ZoneInfo("Asia/Kolkata")).strftime("%d %b, %H:%M IST")
+            eval_str = eval_dt.astimezone(target_tz).strftime(f"%d %b, %H:%M {tz_label}")
         except Exception:
-            eval_str = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d %b, %H:%M IST")
+            eval_str = datetime.now(target_tz).strftime(f"%d %b, %H:%M {tz_label}")
     else:
-        eval_str = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d %b, %H:%M IST")
+        eval_str = datetime.now(target_tz).strftime(f"%d %b, %H:%M {tz_label}")
 
     # 1. Summary text (for Add/Edit Modal Preview)
     if funnel.get("skipped_reason"):
@@ -1561,8 +1568,13 @@ class RuleBasedEngine:
                                     )
                                 )
 
-            eval_time = datetime.now(ZoneInfo("Asia/Kolkata"))
+            tz_name = getattr(account, "timezone", None) or marketplace_or_in(getattr(account, "marketplace", "IN")).get("timezone", "Asia/Kolkata")
+            try:
+                eval_time = datetime.now(ZoneInfo(tz_name))
+            except Exception:
+                eval_time = datetime.now(ZoneInfo("Asia/Kolkata"))
             rule_funnel = {
+                "timezone": tz_name,
                 "entities_in_scope": entities_in_scope,
                 "enabled_campaigns_count": len(enabled_campaigns_in_scope),
                 "total_campaigns_count": len(campaigns_in_scope),

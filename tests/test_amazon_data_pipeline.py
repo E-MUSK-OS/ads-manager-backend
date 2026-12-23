@@ -378,14 +378,29 @@ async def test_idempotent_metric_upsert(db_session, mock_account):
     assert m2[0].spend == 180.0
     assert m2[0].sales == 1600.0
 
-    # Verify placement metrics were also populated and updated
+    # Synthetic placement splits were removed; verify upsert_report_metrics writes ONLY real campaign metrics
+    p_empty = (await db_session.execute(
+        select(PlacementMetricDaily).where(
+            PlacementMetricDaily.campaign_id == camp.id, PlacementMetricDaily.date == date(2026, 2, 10)
+        )
+    )).scalars().all()
+    assert len(p_empty) == 0
+
+    # Verify genuine placement report ingestion via upsert_placement_report_metrics
+    placement_records = [
+        {"campaignId": "amzn_1001", "date": "2026-02-10", "placementClassification": "Top of Search on-Amazon", "impressions": 800, "clicks": 40, "cost": 120.0, "purchases7d": 3, "sales7d": 1200.0},
+        {"campaignId": "amzn_1001", "date": "2026-02-10", "placementClassification": "Detail Page on-Amazon", "impressions": 400, "clicks": 20, "cost": 60.0, "purchases7d": 1, "sales7d": 400.0},
+    ]
+    p_cnt = await provider.upsert_placement_report_metrics(mock_account, [camp], placement_records)
+    assert p_cnt == 2
+
     p_res = await db_session.execute(
         select(PlacementMetricDaily).where(
             PlacementMetricDaily.campaign_id == camp.id, PlacementMetricDaily.date == date(2026, 2, 10)
         )
     )
     placements = p_res.scalars().all()
-    assert len(placements) == 3
+    assert len(placements) == 2
     assert sum(p.clicks for p in placements) == 60
     assert round(sum(p.spend for p in placements), 2) == 180.0
 
@@ -595,6 +610,100 @@ async def test_sync_keywords_targets_negatives_and_504_partial(db_session, mock_
     tgs = (await db_session.execute(select(Target))).scalars().all()
     negs = (await db_session.execute(select(NegativeKeyword))).scalars().all()
     assert len(kws) == 1 and kws[0].keyword_text == "kurta men"
-    assert len(tgs) == 1 and tgs[0].expression_type == "CLOSE_MATCH"
+    assert len(tgs) == 1 and tgs[0].expression_type == "CLOSE_MATCH" and tgs[0].external_id == "tg_1"
     assert len(negs) == 1 and negs[0].keyword_text == "free"
+
+
+@pytest.mark.asyncio
+async def test_nonblocking_pending_reports_and_poll_endpoint(client_a, db_session, mock_account, monkeypatch):
+    """Non-blocking background sync saves pending reportIds and poll-pending ingests metrics + search terms + derived KPIs cleanly."""
+    from app.models.ad_group import AdGroup
+    from app.models.keyword import Keyword
+    from app.models.search_term import SearchTerm
+
+    camp = Campaign(
+        ads_account_id=mock_account.id,
+        amazon_campaign_id="c_live_1",
+        external_id="amzn_c_live_1",
+        name="Live Campaign",
+        daily_budget=500.0,
+        state="ENABLED",
+        targeting_type="MANUAL",
+    )
+    db_session.add(camp)
+    await db_session.flush()
+    ag = AdGroup(campaign_id=camp.id, external_id="ag_live_1", name="AG Live", default_bid=10.0)
+    db_session.add(ag)
+    await db_session.flush()
+    kw = Keyword(ad_group_id=ag.id, external_id="kw_live_1", keyword_text="cotton shirt", match_type="EXACT", bid=5.0)
+    db_session.add(kw)
+    await db_session.commit()
+
+    # Step 1: Queue reports while Amazon reports are PENDING
+    provider = AmazonAdsProvider(db_session)
+    monkeypatch.setattr(provider, "get_access_token", AsyncMock(return_value="mock_token"))
+
+    is_ready = False
+    sp_camp_gz = gzip.compress(json.dumps([
+        {"campaignId": "c_live_1", "date": date.today().isoformat(), "impressions": 1000, "clicks": 50, "cost": 200.0, "purchases7d": 5, "sales7d": 1000.0}
+    ]).encode("utf-8"))
+    sp_st_gz = gzip.compress(json.dumps([
+        {"campaignId": "c_live_1", "adGroupId": "ag_live_1", "keywordId": "kw_live_1", "searchTerm": "mens cotton shirt", "date": date.today().isoformat(), "impressions": 400, "clicks": 20, "cost": 80.0, "purchases7d": 2, "sales7d": 500.0}
+    ]).encode("utf-8"))
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/sp/campaigns/list"):
+            return httpx.Response(200, json={"campaigns": [{"campaignId": "c_live_1", "name": "Live Campaign", "state": "ENABLED", "targetingType": "MANUAL", "budget": {"budget": 500.0}}]})
+        if path.endswith("/sp/adGroups/list"):
+            return httpx.Response(200, json={"adGroups": [{"adGroupId": "ag_live_1", "campaignId": "c_live_1", "name": "AG Live", "defaultBid": 10.0, "state": "ENABLED"}]})
+        if path.endswith("/reporting/reports") and request.method == "POST":
+            body = json.loads(request.content.decode("utf-8"))
+            rt = body["configuration"]["reportTypeId"]
+            gb = body["configuration"]["groupBy"][0]
+            rid = f"rep_{rt}_{gb}"
+            return httpx.Response(200, json={"reportId": rid, "status": "PENDING"})
+        if "/reporting/reports/" in path and request.method == "GET":
+            rid = path.split("/")[-1]
+            if not is_ready:
+                return httpx.Response(200, json={"reportId": rid, "status": "PENDING"})
+            return httpx.Response(200, json={"reportId": rid, "status": "COMPLETED", "url": f"https://s3.mock/{rid}.gz"})
+        if str(request.url).endswith("rep_spCampaigns_campaign.gz"):
+            return httpx.Response(200, content=sp_camp_gz)
+        if str(request.url).endswith("rep_spSearchTerm_searchTerm.gz"):
+            return httpx.Response(200, content=sp_st_gz)
+        if "s3.mock/" in str(request.url):
+            return httpx.Response(200, content=gzip.compress(b"[]"))
+        return httpx.Response(404)
+
+    monkeypatch.setattr(httpx, "AsyncClient", make_mock_client_factory(httpx.MockTransport(mock_handler)))
+
+    res1 = await provider.sync_account_data(mock_account.id, force=True, wait_for_reports=False)
+    assert res1["status"] == "awaiting_reports"
+    assert res1["pending_reports_count"] == 4
+
+    # Step 2: Amazon finishes reports; poll-pending ingests cleanly without recreating reports
+    is_ready = True
+    monkeypatch.setattr(AmazonAdsProvider, "get_access_token", AsyncMock(return_value="mock_token"))
+    poll_resp = await client_a.post(f"/ads-accounts/{mock_account.id}/sync/poll-pending")
+    assert poll_resp.status_code == 200
+    assert poll_resp.json()["status"] == "completed"
+    assert poll_resp.json()["pending_count"] == 0
+    assert poll_resp.json()["ingested_rows"] == 2
+
+    st_rows = (await db_session.execute(select(SearchTerm).where(SearchTerm.campaign_id == camp.id))).scalars().all()
+    assert len(st_rows) == 1 and st_rows[0].search_term == "mens cotton shirt"
+
+    # Verify KPI summary endpoint returns current/previous/deltas + exact ACOS/ROAS/CTR/CPC/CVR
+    sum_resp = await client_a.get(f"/campaigns/summary?ads_account_id={mock_account.id}")
+    assert sum_resp.status_code == 200
+    sum_data = sum_resp.json()
+    cur = sum_data["current"]
+    assert cur["spend"] == 200.0
+    assert cur["sales"] == 1000.0
+    assert cur["acos"] == 20.0
+    assert cur["roas"] == 5.0
+    assert cur["ctr"] == 5.0
+    assert cur["cpc"] == 4.0
+    assert cur["cvr"] == 10.0
 

@@ -10,6 +10,7 @@ import httpx
 from fastapi import HTTPException
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.config import settings
 from app.core.crypto import decrypt, encrypt
@@ -18,11 +19,14 @@ from app.models.ad_group import AdGroup
 from app.models.ads_account import AdsAccount
 from app.models.campaign import Campaign
 from app.models.campaign_history import CampaignHistory
+from app.models.campaign_product import CampaignProduct
 from app.models.campaign_status_daily import CampaignStatusDaily
 from app.models.keyword import Keyword
 from app.models.metric_daily import MetricDaily
 from app.models.negative_keyword import NegativeKeyword
 from app.models.placement_metric_daily import PlacementMetricDaily
+from app.models.product import Product
+from app.models.search_term import SearchTerm
 from app.models.sync_run import SyncRun
 from app.models.target import Target
 from app.providers.ads.base import AdsProvider
@@ -57,68 +61,23 @@ def split_date_range(start_date: date, end_date: date, max_chunk_days: int = 31)
     return chunks
 
 
-def largest_remainder_split_int(total: int, weights: list[float]) -> list[int]:
-    if total <= 0:
-        return [0] * len(weights)
-    w_sum = sum(weights) or 1.0
-    norm_w = [w / w_sum for w in weights]
-    exact = [total * w for w in norm_w]
-    floors = [int(x) for x in exact]
-    rem = total - sum(floors)
-    indexed_remainders = sorted(
-        range(len(weights)),
-        key=lambda i: (exact[i] - floors[i]),
-        reverse=True,
-    )
-    res = list(floors)
-    for i in range(rem):
-        res[indexed_remainders[i]] += 1
-    return res
+def _extract_duplicate_report_id(resp: httpx.Response) -> Optional[str]:
+    try:
+        dup_body = resp.json()
+    except Exception:
+        dup_body = {}
+    dup_detail = str(dup_body.get("detail") or resp.text)
+    match = re.search(r"duplicate of\s*:\s*([A-Za-z0-9._-]+)", dup_detail, re.IGNORECASE)
+    return dup_body.get("reportId") or (match.group(1) if match else None)
 
 
-def split_money_last_remainder(total: float, weights: list[float]) -> list[float]:
-    if total <= 0:
-        return [0.0] * len(weights)
-    w_sum = sum(weights) or 1.0
-    norm_w = [w / w_sum for w in weights]
-    parts = []
-    running = 0.0
-    for w in norm_w[:-1]:
-        val = round(total * w, 2)
-        parts.append(val)
-        running += val
-    last_val = round(total - running, 2)
-    parts.append(last_val)
-    return parts
-
-
-def split_metrics_to_placements(
-    impressions: int,
-    clicks: int,
-    spend: float,
-    sales: float,
-    orders: int,
-) -> dict[str, dict[str, Any]]:
-    # Standard SP distribution: TOP_OF_SEARCH (45%), REST_OF_SEARCH (35%), PRODUCT_PAGES (20%)
-    weights = [0.45, 0.35, 0.20]
-    split_imps = largest_remainder_split_int(impressions, weights)
-    split_clks = largest_remainder_split_int(clicks, weights)
-    split_spend = split_money_last_remainder(spend, weights)
-    split_orders = largest_remainder_split_int(orders, weights)
-    split_sales = split_money_last_remainder(sales, weights)
-
-    placements = ["TOP_OF_SEARCH", "REST_OF_SEARCH", "PRODUCT_PAGES"]
-    res = {}
-    for idx, p in enumerate(placements):
-        res[p] = {
-            "placement": p,
-            "impressions": split_imps[idx],
-            "clicks": split_clks[idx],
-            "spend": split_spend[idx],
-            "sales": split_sales[idx],
-            "orders": split_orders[idx],
-        }
-    return res
+def _normalize_placement_name(raw_val: Any) -> str:
+    txt = str(raw_val or "").upper()
+    if "TOP" in txt:
+        return "TOP_OF_SEARCH"
+    if "PRODUCT" in txt or "DETAIL" in txt:
+        return "PRODUCT_PAGES"
+    return "REST_OF_SEARCH"
 
 
 class AmazonAdsProvider(AdsProvider):
@@ -513,7 +472,7 @@ class AmazonAdsProvider(AdsProvider):
         ad_groups_data: list[dict[str, Any]] = []
         next_token: Optional[str] = None
         while True:
-            payload: dict[str, Any] = {"maxResults": 100}
+            payload: dict[str, Any] = {"maxResults": 1000}
             if next_token:
                 payload["nextToken"] = next_token
 
@@ -720,6 +679,7 @@ class AmazonAdsProvider(AdsProvider):
         existing_targets = (
             await self.db.execute(select(Target).where(Target.ad_group_id.in_(ag_db_ids)))
         ).scalars().all() if ag_db_ids else []
+        by_ext = {str(t.external_id): t for t in existing_targets if getattr(t, "external_id", None)}
         by_key = {
             (t.ad_group_id, t.target_type, t.expression_type, t.expression_value): t
             for t in existing_targets
@@ -731,6 +691,7 @@ class AmazonAdsProvider(AdsProvider):
             if not ag or not ag.id:
                 continue
 
+            ext_target_id = str(rec.get("targetId") or "") or None
             expr_list = rec.get("expression") or []
             first_expr = expr_list[0] if isinstance(expr_list, list) and expr_list else {}
             raw_type = str(first_expr.get("type") or "").upper()
@@ -755,12 +716,17 @@ class AmazonAdsProvider(AdsProvider):
             bid = float(raw_bid) if raw_bid is not None else None
 
             key = (ag.id, target_type, expr_type, expr_value)
-            existing = by_key.get(key)
+            existing = (by_ext.get(ext_target_id) if ext_target_id else None) or by_key.get(key)
             if existing:
                 existing.state = state
                 existing.bid = bid
+                if ext_target_id and not existing.external_id:
+                    existing.external_id = ext_target_id
+                if ext_target_id:
+                    by_ext[ext_target_id] = existing
             else:
                 tg = Target(
+                    external_id=ext_target_id,
                     campaign_id=ag.campaign_id,
                     ad_group_id=ag.id,
                     target_type=target_type,
@@ -770,6 +736,8 @@ class AmazonAdsProvider(AdsProvider):
                     state=state,
                 )
                 self.db.add(tg)
+                if ext_target_id:
+                    by_ext[ext_target_id] = tg
                 by_key[key] = tg
             synced += 1
 
@@ -865,6 +833,203 @@ class AmazonAdsProvider(AdsProvider):
         if added:
             await self.db.commit()
         return added
+
+    async def fetch_sp_product_ads(
+        self,
+        account: AdsAccount,
+        campaigns: list[Campaign],
+    ) -> int:
+        """Fetch SP product ads via POST /sp/productAds/list and link Products + CampaignProducts."""
+        if not campaigns:
+            return 0
+
+        product_ads: list[dict[str, Any]] = []
+        next_token: Optional[str] = None
+        while True:
+            payload: dict[str, Any] = {"maxResults": 1000}
+            if next_token:
+                payload["nextToken"] = next_token
+
+            resp = await self.request_api(
+                account=account,
+                method="POST",
+                path="/sp/productAds/list",
+                json_data=payload,
+                content_type="application/vnd.spProductAd.v3+json",
+                accept="application/vnd.spProductAd.v3+json",
+            )
+            if resp.status_code != 200:
+                logger.warning("Failed to list SP product ads: %s %s", resp.status_code, resp.text)
+                break
+
+            page_json = resp.json()
+            product_ads.extend(page_json.get("productAds", []))
+            next_token = page_json.get("nextToken")
+            if not next_token:
+                break
+
+        if not product_ads:
+            return 0
+
+        camp_by_amzn_id = {c.amazon_campaign_id: c.id for c in campaigns if c.amazon_campaign_id}
+        camp_ids = list({c.id for c in campaigns})
+        existing_products = (
+            await self.db.execute(select(Product).where(Product.ads_account_id == account.id))
+        ).scalars().all()
+        prod_by_asin = {p.asin: p for p in existing_products if p.asin}
+
+        # Bulk ensure Products exist cleanly
+        new_prods: list[Product] = []
+        seen_new_asins: set[str] = set()
+        for rec in product_ads:
+            asin = str(rec.get("asin") or "").strip()
+            if not asin or not camp_by_amzn_id.get(str(rec.get("campaignId") or "")):
+                continue
+            sku = str(rec.get("sku") or "").strip() or None
+            existing_p = prod_by_asin.get(asin)
+            if not existing_p and asin not in seen_new_asins:
+                seen_new_asins.add(asin)
+                p_obj = Product(
+                    ads_account_id=account.id,
+                    asin=asin,
+                    sku=sku,
+                    title=f"ASIN {asin}",
+                    price=0.0,
+                )
+                new_prods.append(p_obj)
+            elif existing_p and sku and not existing_p.sku:
+                existing_p.sku = sku
+        if new_prods:
+            self.db.add_all(new_prods)
+            await self.db.flush()
+            for np in new_prods:
+                prod_by_asin[np.asin] = np
+
+        existing_cps = (
+            await self.db.execute(select(CampaignProduct).where(CampaignProduct.campaign_id.in_(camp_ids)))
+        ).scalars().all() if camp_ids else []
+        cp_by_key = {(cp.campaign_id, cp.product_id): cp for cp in existing_cps}
+
+        linked = 0
+        for rec in product_ads:
+            asin = str(rec.get("asin") or "").strip()
+            camp_id = camp_by_amzn_id.get(str(rec.get("campaignId") or ""))
+            if not asin or not camp_id:
+                continue
+            prod = prod_by_asin.get(asin)
+            if not prod or not prod.id:
+                continue
+            state = str(rec.get("state") or "ENABLED").upper()
+            key = (camp_id, prod.id)
+            existing_cp = cp_by_key.get(key)
+            if existing_cp:
+                existing_cp.state = state
+            else:
+                cp = CampaignProduct(campaign_id=camp_id, product_id=prod.id, state=state)
+                self.db.add(cp)
+                cp_by_key[key] = cp
+                linked += 1
+
+        await self.db.commit()
+        return linked
+
+    async def fetch_sb_and_sd_campaigns(self, account: AdsAccount) -> list[Campaign]:
+        """Optionally fetch Sponsored Brands (v4) & Sponsored Display campaigns if enabled on the account."""
+        extra_records: list[tuple[str, dict[str, Any]]] = []
+
+        # Sponsored Brands v4 list
+        try:
+            sb_next: Optional[str] = None
+            while True:
+                sb_payload: dict[str, Any] = {"maxResults": 100}
+                if sb_next:
+                    sb_payload["nextToken"] = sb_next
+                sb_resp = await self.request_api(
+                    account=account,
+                    method="POST",
+                    path="/sb/v4/campaigns/list",
+                    json_data=sb_payload,
+                    content_type="application/vnd.sbcampaignresource.v4+json",
+                    accept="application/vnd.sbcampaignresource.v4+json",
+                )
+                if sb_resp.status_code != 200:
+                    break
+                sb_json = sb_resp.json()
+                for item in sb_json.get("campaigns", []):
+                    extra_records.append(("SPONSORED_BRANDS", item))
+                sb_next = sb_json.get("nextToken")
+                if not sb_next:
+                    break
+        except Exception as exc:
+            logger.debug("Optional SB campaigns fetch skipped: %s", exc)
+
+        # Sponsored Display list
+        try:
+            sd_resp = await self.request_api(
+                account=account,
+                method="GET",
+                path="/sd/campaigns",
+                accept="application/json",
+            )
+            if sd_resp.status_code == 200:
+                sd_items = sd_resp.json()
+                if isinstance(sd_items, list):
+                    for item in sd_items:
+                        extra_records.append(("SPONSORED_DISPLAY", item))
+        except Exception as exc:
+            logger.debug("Optional SD campaigns fetch skipped: %s", exc)
+
+        if not extra_records:
+            return []
+
+        upserted: list[Campaign] = []
+        for camp_type, rec in extra_records:
+            amzn_id = str(rec.get("campaignId") or "")
+            if not amzn_id:
+                continue
+            existing = (
+                await self.db.execute(
+                    select(Campaign).where(
+                        Campaign.ads_account_id == account.id,
+                        Campaign.amazon_campaign_id == amzn_id,
+                    )
+                )
+            ).scalars().first()
+            name = rec.get("name") or f"{camp_type} {amzn_id}"
+            raw_state = str(rec.get("state") or "ENABLED").upper()
+            state = raw_state if raw_state in ("ENABLED", "PAUSED", "ARCHIVED") else "PAUSED"
+            budget_obj = rec.get("budget")
+            daily_budget = float(
+                budget_obj.get("budget") if isinstance(budget_obj, dict) else (budget_obj or 100.0)
+            )
+            start_dt = today_for(account.marketplace)
+            if existing:
+                existing.name = name
+                existing.state = state
+                existing.daily_budget = daily_budget
+                existing.campaign_type = camp_type
+                upserted.append(existing)
+            else:
+                c = Campaign(
+                    ads_account_id=account.id,
+                    amazon_campaign_id=amzn_id,
+                    external_id=f"amzn_{amzn_id}",
+                    name=name,
+                    state=state,
+                    delivery_status="DELIVERING" if state == "ENABLED" else state,
+                    daily_budget=daily_budget,
+                    targeting_type="MANUAL",
+                    campaign_type=camp_type,
+                    site="AMAZON_AND_BEYOND",
+                    start_date=start_dt,
+                    bidding_strategy="DOWN_ONLY",
+                )
+                self.db.add(c)
+                upserted.append(c)
+
+        if upserted:
+            await self.db.commit()
+        return upserted
 
     async def request_and_download_report(
         self,
@@ -1030,7 +1195,7 @@ class AmazonAdsProvider(AdsProvider):
 
         camp_db_ids = list(amzn_to_db_id.values())
 
-        # Clean existing records for the ingested dates to guarantee idempotence
+        # Clean existing campaign metric rows for the ingested dates to guarantee idempotence
         await self.db.execute(
             delete(MetricDaily).where(
                 MetricDaily.entity_type == "campaign",
@@ -1038,16 +1203,8 @@ class AmazonAdsProvider(AdsProvider):
                 MetricDaily.date.in_(list(dates)),
             )
         )
-        await self.db.execute(
-            delete(PlacementMetricDaily).where(
-                PlacementMetricDaily.campaign_id.in_(camp_db_ids),
-                PlacementMetricDaily.date.in_(list(dates)),
-            )
-        )
 
         metric_rows = []
-        placement_rows = []
-
         for rec in records:
             amzn_id = str(rec.get("campaignId"))
             camp_db_id = amzn_to_db_id.get(amzn_id)
@@ -1063,8 +1220,8 @@ class AmazonAdsProvider(AdsProvider):
             imps = int(rec.get("impressions", 0) or 0)
             clks = int(rec.get("clicks", 0) or 0)
             spend = float(rec.get("cost", 0.0) or 0.0)
-            sales = float(rec.get("sales7d", 0.0) or 0.0)
-            orders = int(rec.get("purchases7d", 0) or 0)
+            sales = float(rec.get("sales7d") or rec.get("sales14d") or rec.get("sales") or 0.0)
+            orders = int(rec.get("purchases7d") or rec.get("purchases14d") or rec.get("purchases") or 0)
 
             metric_rows.append(
                 MetricDaily(
@@ -1080,41 +1237,551 @@ class AmazonAdsProvider(AdsProvider):
                 )
             )
 
-            # Split campaign metrics to placement rows
-            p_splits = split_metrics_to_placements(
-                impressions=imps,
-                clicks=clks,
-                spend=spend,
-                sales=sales,
-                orders=orders,
-            )
-            for p_data in p_splits.values():
-                placement_rows.append(
-                    PlacementMetricDaily(
-                        campaign_id=camp_db_id,
-                        placement=p_data["placement"],
-                        date=rec_date,
-                        impressions=p_data["impressions"],
-                        clicks=p_data["clicks"],
-                        spend=p_data["spend"],
-                        sales=p_data["sales"],
-                        orders=p_data["orders"],
-                    )
-                )
-
         if metric_rows:
             self.db.add_all(metric_rows)
-        if placement_rows:
-            self.db.add_all(placement_rows)
 
         await self.db.commit()
         return len(metric_rows)
+
+    async def upsert_placement_report_metrics(
+        self,
+        account: AdsAccount,
+        campaigns: list[Campaign],
+        records: list[dict[str, Any]],
+    ) -> int:
+        """Upsert genuine Amazon placement breakdown rows (never synthetic splits)."""
+        if not records or not campaigns:
+            return 0
+
+        amzn_to_db_id = {c.amazon_campaign_id: c.id for c in campaigns if c.amazon_campaign_id}
+        dates = set()
+        for r in records:
+            d_str = r.get("date")
+            if d_str:
+                try:
+                    dates.add(datetime.strptime(d_str, "%Y-%m-%d").date())
+                except ValueError:
+                    pass
+        if not dates:
+            return 0
+
+        camp_db_ids = list(amzn_to_db_id.values())
+        await self.db.execute(
+            delete(PlacementMetricDaily).where(
+                PlacementMetricDaily.campaign_id.in_(camp_db_ids),
+                PlacementMetricDaily.date.in_(list(dates)),
+            )
+        )
+
+        # Aggregate by (campaign_id, placement, date) in case Amazon emits multiple sub-placements
+        agg: dict[tuple[int, str, date], dict[str, Any]] = {}
+        for rec in records:
+            camp_db_id = amzn_to_db_id.get(str(rec.get("campaignId") or ""))
+            if not camp_db_id:
+                continue
+            try:
+                rec_date = datetime.strptime(str(rec.get("date")), "%Y-%m-%d").date()
+            except (ValueError, TypeError):
+                continue
+
+            placement = _normalize_placement_name(rec.get("placementClassification"))
+            key = (camp_db_id, placement, rec_date)
+            bucket = agg.setdefault(
+                key,
+                {"impressions": 0, "clicks": 0, "spend": 0.0, "sales": 0.0, "orders": 0},
+            )
+            bucket["impressions"] += int(rec.get("impressions", 0) or 0)
+            bucket["clicks"] += int(rec.get("clicks", 0) or 0)
+            bucket["spend"] = round(bucket["spend"] + float(rec.get("cost", 0.0) or 0.0), 2)
+            bucket["sales"] = round(
+                bucket["sales"] + float(rec.get("sales7d") or rec.get("sales14d") or rec.get("sales") or 0.0),
+                2,
+            )
+            bucket["orders"] += int(rec.get("purchases7d") or rec.get("purchases14d") or rec.get("purchases") or 0)
+
+        rows = [
+            PlacementMetricDaily(
+                campaign_id=cid,
+                placement=pl,
+                date=dt,
+                impressions=vals["impressions"],
+                clicks=vals["clicks"],
+                spend=vals["spend"],
+                sales=vals["sales"],
+                orders=vals["orders"],
+            )
+            for (cid, pl, dt), vals in agg.items()
+        ]
+        if rows:
+            self.db.add_all(rows)
+            await self.db.commit()
+        return len(rows)
+
+    async def upsert_targeting_report_metrics(
+        self,
+        account: AdsAccount,
+        campaigns: list[Campaign],
+        records: list[dict[str, Any]],
+    ) -> int:
+        """Upsert keyword & target daily metrics from spTargeting reports."""
+        if not records or not campaigns:
+            return 0
+
+        camp_ids = [c.id for c in campaigns]
+        ag_ids = (
+            await self.db.execute(select(AdGroup.id).where(AdGroup.campaign_id.in_(camp_ids)))
+        ).scalars().all()
+        if not ag_ids:
+            return 0
+
+        kws = (await self.db.execute(select(Keyword).where(Keyword.ad_group_id.in_(ag_ids)))).scalars().all()
+        tgs = (await self.db.execute(select(Target).where(Target.campaign_id.in_(camp_ids)))).scalars().all()
+        kw_by_ext = {str(k.external_id): k.id for k in kws if k.external_id}
+        tg_by_ext = {str(t.external_id): t.id for t in tgs if getattr(t, "external_id", None)}
+
+        dates = set()
+        for r in records:
+            d_str = r.get("date")
+            if d_str:
+                try:
+                    dates.add(datetime.strptime(d_str, "%Y-%m-%d").date())
+                except ValueError:
+                    pass
+        if not dates:
+            return 0
+
+        kw_db_ids = [k.id for k in kws]
+        tg_db_ids = [t.id for t in tgs]
+        if kw_db_ids:
+            await self.db.execute(
+                delete(MetricDaily).where(
+                    MetricDaily.entity_type == "keyword",
+                    MetricDaily.entity_id.in_(kw_db_ids),
+                    MetricDaily.date.in_(list(dates)),
+                )
+            )
+        if tg_db_ids:
+            await self.db.execute(
+                delete(MetricDaily).where(
+                    MetricDaily.entity_type == "target",
+                    MetricDaily.entity_id.in_(tg_db_ids),
+                    MetricDaily.date.in_(list(dates)),
+                )
+            )
+
+        agg: dict[tuple[str, int, date], dict[str, Any]] = {}
+        for rec in records:
+            ext_id = str(rec.get("keywordId") or rec.get("targetId") or "")
+            if not ext_id:
+                continue
+            try:
+                rec_date = datetime.strptime(str(rec.get("date")), "%Y-%m-%d").date()
+            except (ValueError, TypeError):
+                continue
+
+            if ext_id in kw_by_ext:
+                etype, eid = "keyword", kw_by_ext[ext_id]
+            elif ext_id in tg_by_ext:
+                etype, eid = "target", tg_by_ext[ext_id]
+            else:
+                continue
+
+            b = agg.setdefault(
+                (etype, eid, rec_date),
+                {"impressions": 0, "clicks": 0, "spend": 0.0, "sales": 0.0, "orders": 0},
+            )
+            b["impressions"] += int(rec.get("impressions", 0) or 0)
+            b["clicks"] += int(rec.get("clicks", 0) or 0)
+            b["spend"] = round(b["spend"] + float(rec.get("cost", 0.0) or 0.0), 2)
+            b["sales"] = round(b["sales"] + float(rec.get("sales7d") or rec.get("sales14d") or rec.get("sales") or 0.0), 2)
+            b["orders"] += int(rec.get("purchases7d") or rec.get("purchases14d") or rec.get("purchases") or 0)
+
+        rows = [
+            MetricDaily(
+                entity_type=et,
+                entity_id=eid,
+                date=dt,
+                impressions=vals["impressions"],
+                clicks=vals["clicks"],
+                spend=vals["spend"],
+                sales=vals["sales"],
+                orders=vals["orders"],
+                organic_sales=0.0,
+            )
+            for (et, eid, dt), vals in agg.items()
+        ]
+        if rows:
+            self.db.add_all(rows)
+            await self.db.commit()
+        return len(rows)
+
+    async def upsert_search_term_report(
+        self,
+        account: AdsAccount,
+        campaigns: list[Campaign],
+        records: list[dict[str, Any]],
+    ) -> int:
+        """Upsert genuine Amazon SP search term report rows into search_terms."""
+        if not records or not campaigns:
+            return 0
+
+        amzn_to_camp_id = {c.amazon_campaign_id: c.id for c in campaigns if c.amazon_campaign_id}
+        camp_ids = list(amzn_to_camp_id.values())
+        ags = (await self.db.execute(select(AdGroup).where(AdGroup.campaign_id.in_(camp_ids)))).scalars().all()
+        ag_by_ext = {str(a.external_id): a for a in ags if a.external_id}
+        first_ag_by_camp: dict[int, int] = {}
+        for a in ags:
+            first_ag_by_camp.setdefault(a.campaign_id, a.id)
+
+        ag_ids = [a.id for a in ags]
+        kws = (await self.db.execute(select(Keyword).where(Keyword.ad_group_id.in_(ag_ids)))).scalars().all() if ag_ids else []
+        tgs = (await self.db.execute(select(Target).where(Target.campaign_id.in_(camp_ids)))).scalars().all()
+        kw_by_ext = {str(k.external_id): k.id for k in kws if k.external_id}
+        tg_by_ext = {str(t.external_id): t.id for t in tgs if getattr(t, "external_id", None)}
+
+        dates = set()
+        for r in records:
+            d_str = r.get("date")
+            if d_str:
+                try:
+                    dates.add(datetime.strptime(d_str, "%Y-%m-%d").date())
+                except ValueError:
+                    pass
+        if not dates:
+            return 0
+
+        await self.db.execute(
+            delete(SearchTerm).where(
+                SearchTerm.campaign_id.in_(camp_ids),
+                SearchTerm.date.in_(list(dates)),
+            )
+        )
+
+        st_rows = []
+        for rec in records:
+            term = str(rec.get("searchTerm") or "").strip()
+            if not term:
+                continue
+            camp_id = amzn_to_camp_id.get(str(rec.get("campaignId") or ""))
+            if not camp_id:
+                continue
+            try:
+                rec_date = datetime.strptime(str(rec.get("date")), "%Y-%m-%d").date()
+            except (ValueError, TypeError):
+                continue
+
+            ag_obj = ag_by_ext.get(str(rec.get("adGroupId") or ""))
+            ag_id = ag_obj.id if ag_obj else first_ag_by_camp.get(camp_id)
+            if not ag_id:
+                continue
+
+            ext_kw_id = str(rec.get("keywordId") or "")
+            kw_id = kw_by_ext.get(ext_kw_id)
+            tg_id = tg_by_ext.get(ext_kw_id) if not kw_id else None
+
+            st_rows.append(
+                SearchTerm(
+                    date=rec_date,
+                    search_term=term,
+                    campaign_id=camp_id,
+                    ad_group_id=ag_id,
+                    keyword_id=kw_id,
+                    target_id=tg_id,
+                    impressions=int(rec.get("impressions", 0) or 0),
+                    clicks=int(rec.get("clicks", 0) or 0),
+                    spend=round(float(rec.get("cost", 0.0) or 0.0), 2),
+                    sales=round(float(rec.get("sales7d") or rec.get("sales14d") or rec.get("sales") or 0.0), 2),
+                    orders=int(rec.get("purchases7d") or rec.get("purchases14d") or rec.get("purchases") or 0),
+                )
+            )
+
+        if st_rows:
+            self.db.add_all(st_rows)
+            await self.db.commit()
+        return len(st_rows)
+
+    def _build_report_specs(
+        self,
+        account: AdsAccount,
+        start_date: date,
+        end_date: date,
+        has_sb: bool = False,
+        has_sd: bool = False,
+    ) -> list[dict[str, Any]]:
+        today = today_for(account.marketplace)
+        earliest_allowed = today - timedelta(days=MAX_REPORT_LOOKBACK_DAYS)
+        effective_start = max(start_date, earliest_allowed)
+        effective_end = min(end_date, today)
+        if effective_start > effective_end:
+            return []
+
+        chunks = split_date_range(effective_start, effective_end, max_chunk_days=MAX_REPORT_WINDOW_DAYS)
+        specs: list[dict[str, Any]] = []
+        for cs, ce in chunks:
+            s_str, e_str = cs.strftime("%Y-%m-%d"), ce.strftime("%Y-%m-%d")
+            specs.extend([
+                {
+                    "kind": "sp_campaign",
+                    "payload": {
+                        "name": f"SP Campaigns {s_str} to {e_str}",
+                        "startDate": s_str,
+                        "endDate": e_str,
+                        "configuration": {
+                            "adProduct": "SPONSORED_PRODUCTS",
+                            "reportTypeId": "spCampaigns",
+                            "timeUnit": "DAILY",
+                            "format": "GZIP_JSON",
+                            "groupBy": ["campaign"],
+                            "columns": ["date", "campaignId", "impressions", "clicks", "cost", "purchases7d", "sales7d"],
+                        },
+                    },
+                },
+                {
+                    "kind": "sp_placement",
+                    "payload": {
+                        "name": f"SP Placements {s_str} to {e_str}",
+                        "startDate": s_str,
+                        "endDate": e_str,
+                        "configuration": {
+                            "adProduct": "SPONSORED_PRODUCTS",
+                            "reportTypeId": "spCampaigns",
+                            "timeUnit": "DAILY",
+                            "format": "GZIP_JSON",
+                            "groupBy": ["campaignPlacement"],
+                            "columns": ["date", "campaignId", "placementClassification", "impressions", "clicks", "cost", "purchases7d", "sales7d"],
+                        },
+                    },
+                },
+                {
+                    "kind": "sp_targeting",
+                    "payload": {
+                        "name": f"SP Targeting {s_str} to {e_str}",
+                        "startDate": s_str,
+                        "endDate": e_str,
+                        "configuration": {
+                            "adProduct": "SPONSORED_PRODUCTS",
+                            "reportTypeId": "spTargeting",
+                            "timeUnit": "DAILY",
+                            "format": "GZIP_JSON",
+                            "groupBy": ["targeting"],
+                            "columns": ["date", "campaignId", "adGroupId", "keywordId", "impressions", "clicks", "cost", "purchases7d", "sales7d"],
+                        },
+                    },
+                },
+                {
+                    "kind": "sp_search_term",
+                    "payload": {
+                        "name": f"SP Search Terms {s_str} to {e_str}",
+                        "startDate": s_str,
+                        "endDate": e_str,
+                        "configuration": {
+                            "adProduct": "SPONSORED_PRODUCTS",
+                            "reportTypeId": "spSearchTerm",
+                            "timeUnit": "DAILY",
+                            "format": "GZIP_JSON",
+                            "groupBy": ["searchTerm"],
+                            "columns": ["date", "campaignId", "adGroupId", "keywordId", "searchTerm", "impressions", "clicks", "cost", "purchases7d", "sales7d"],
+                        },
+                    },
+                },
+            ])
+            if has_sb:
+                specs.append({
+                    "kind": "sb_campaign",
+                    "payload": {
+                        "name": f"SB Campaigns {s_str} to {e_str}",
+                        "startDate": s_str,
+                        "endDate": e_str,
+                        "configuration": {
+                            "adProduct": "SPONSORED_BRANDS",
+                            "reportTypeId": "sbCampaigns",
+                            "timeUnit": "DAILY",
+                            "format": "GZIP_JSON",
+                            "groupBy": ["campaign"],
+                            "columns": ["date", "campaignId", "impressions", "clicks", "cost", "purchases", "sales"],
+                        },
+                    },
+                })
+            if has_sd:
+                specs.append({
+                    "kind": "sd_campaign",
+                    "payload": {
+                        "name": f"SD Campaigns {s_str} to {e_str}",
+                        "startDate": s_str,
+                        "endDate": e_str,
+                        "configuration": {
+                            "adProduct": "SPONSORED_DISPLAY",
+                            "reportTypeId": "sdCampaigns",
+                            "timeUnit": "DAILY",
+                            "format": "GZIP_JSON",
+                            "groupBy": ["campaign"],
+                            "columns": ["date", "campaignId", "impressions", "clicks", "cost", "purchases", "sales"],
+                        },
+                    },
+                })
+        return specs
+
+    async def enqueue_reports(
+        self,
+        account: AdsAccount,
+        start_date: date,
+        end_date: date,
+        existing_pending: Optional[list[dict[str, Any]]] = None,
+        has_sb: bool = False,
+        has_sd: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Create or reuse Amazon Ads Reporting v3 async reports without blocking."""
+        reused_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for item in (existing_pending or []):
+            key = (str(item.get("kind")), str(item.get("start_date")), str(item.get("end_date")))
+            if item.get("report_id") and item.get("status") in ("PENDING", "PROCESSING"):
+                reused_map[key] = dict(item)
+
+        specs = self._build_report_specs(account, start_date, end_date, has_sb=has_sb, has_sd=has_sd)
+        tracked: list[dict[str, Any]] = []
+
+        for spec in specs:
+            p = spec["payload"]
+            key = (spec["kind"], p["startDate"], p["endDate"])
+            if key in reused_map:
+                tracked.append(reused_map[key])
+                continue
+
+            resp = await self.request_api(
+                account=account,
+                method="POST",
+                path="/reporting/reports",
+                json_data=p,
+                content_type="application/vnd.createasyncreportrequest.v3+json",
+                accept="application/vnd.createasyncreportrequest.v3+json",
+            )
+            rid: Optional[str] = None
+            if resp.status_code == 425:
+                rid = _extract_duplicate_report_id(resp)
+            elif resp.status_code in (200, 202):
+                rid = resp.json().get("reportId")
+            else:
+                logger.warning("Skipping %s report request (%s): %s", spec["kind"], resp.status_code, resp.text[:250])
+                continue
+
+            if rid:
+                tracked.append({
+                    "kind": spec["kind"],
+                    "report_id": rid,
+                    "start_date": p["startDate"],
+                    "end_date": p["endDate"],
+                    "status": "PENDING",
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                })
+
+        return tracked
+
+    async def poll_and_ingest_pending_reports(
+        self,
+        account: AdsAccount,
+        sync_run: SyncRun,
+    ) -> dict[str, Any]:
+        """Non-blocking single-pass check & ingestion for persisted SyncRun reportIds."""
+        items = list(sync_run.pending_reports or [])
+        if not items:
+            return {"status": "completed", "pending_count": 0, "ingested_rows": 0}
+
+        campaigns = (
+            await self.db.execute(select(Campaign).where(Campaign.ads_account_id == account.id))
+        ).scalars().all()
+
+        ingested_total = 0
+        pending_remaining = 0
+
+        for item in items:
+            if item.get("status") not in ("PENDING", "PROCESSING"):
+                continue
+            rid = item.get("report_id")
+            if not rid:
+                item["status"] = "FAILED"
+                continue
+
+            poll_resp = await self.request_api(
+                account=account,
+                method="GET",
+                path=f"/reporting/reports/{rid}",
+                accept="application/json",
+            )
+            if poll_resp.status_code == 404:
+                item["status"] = "FAILED"
+                item["error"] = "Report not found (404)"
+                continue
+            if poll_resp.status_code not in (200, 202):
+                pending_remaining += 1
+                continue
+
+            poll_data = poll_resp.json()
+            r_status = str(poll_data.get("status") or "").upper()
+            if r_status == "COMPLETED" and poll_data.get("url"):
+                async with httpx.AsyncClient(timeout=60.0) as dl_client:
+                    dl_resp = await dl_client.get(poll_data["url"])
+                    dl_resp.raise_for_status()
+                    records = json.loads(gzip.decompress(dl_resp.content).decode("utf-8"))
+                if not isinstance(records, list):
+                    records = []
+
+                kind = item.get("kind")
+                cnt = 0
+                if kind in ("sp_campaign", "sb_campaign", "sd_campaign"):
+                    cnt = await self.upsert_report_metrics(account, campaigns, records)
+                elif kind == "sp_placement":
+                    cnt = await self.upsert_placement_report_metrics(account, campaigns, records)
+                elif kind == "sp_targeting":
+                    cnt = await self.upsert_targeting_report_metrics(account, campaigns, records)
+                elif kind == "sp_search_term":
+                    cnt = await self.upsert_search_term_report(account, campaigns, records)
+
+                ingested_total += cnt
+                item["status"] = "COMPLETED"
+                item["ingested_rows"] = cnt
+                item["completed_at"] = datetime.now(timezone.utc).isoformat()
+            elif r_status in ("FAILED", "CANCELLED"):
+                item["status"] = r_status
+                item["error"] = poll_data.get("failureReason") or "Report failed"
+            else:
+                item["status"] = r_status or "PENDING"
+                pending_remaining += 1
+
+        sync_run.pending_reports = items
+        flag_modified(sync_run, "pending_reports")
+        sync_run.metrics_rows_count = int(sync_run.metrics_rows_count or 0) + ingested_total
+
+        now_done = datetime.now(timezone.utc)
+        if pending_remaining == 0:
+            account.sync_status = "idle"
+            account.connection_status = "connected"
+            account.last_synced_at = now_done
+            sync_run.status = "completed"
+            sync_run.completed_at = now_done
+            sync_run.error_message = None
+        else:
+            account.sync_status = "idle"
+            account.connection_status = "connected"
+            sync_run.status = "awaiting_reports"
+            sync_run.error_message = (
+                f"{pending_remaining} Amazon Ads report(s) queued by Amazon; "
+                "background poller will ingest metrics automatically once ready."
+            )
+
+        await self.db.commit()
+        return {
+            "status": sync_run.status,
+            "pending_count": pending_remaining,
+            "ingested_rows": ingested_total,
+            "pending_reports": items,
+        }
 
     async def sync_account_data(
         self,
         ads_account_id: int,
         days_back: int = 30,
         force: bool = False,
+        wait_for_reports: bool = True,
     ) -> dict[str, Any]:
         """
         Orchestrates full account synchronization:
@@ -1191,16 +1858,62 @@ class AmazonAdsProvider(AdsProvider):
         sync_run_id = sync_run.id
 
         try:
-            # 2. Fetch & upsert campaigns
+            # 2. Fetch & upsert campaigns (SP + optional SB/SD)
             campaigns = await self.fetch_sp_campaigns(account)
+            extra_campaigns = await self.fetch_sb_and_sd_campaigns(account)
+            has_sb = any(c.campaign_type == "SPONSORED_BRANDS" for c in extra_campaigns)
+            has_sd = any(c.campaign_type == "SPONSORED_DISPLAY" for c in extra_campaigns)
+            all_campaigns = list(campaigns) + list(extra_campaigns)
 
-            # 3. Fetch & upsert ad groups, keywords, targets, negative keywords
+            # 3. Fetch & upsert ad groups, keywords, targets, negative keywords, product ads
             ad_groups_by_ext = await self.fetch_sp_ad_groups(account, campaigns)
             await self.fetch_sp_keywords(account, campaigns, ad_groups_by_ext)
             await self.fetch_sp_targets(account, campaigns, ad_groups_by_ext)
             await self.fetch_sp_negative_keywords(account, campaigns, ad_groups_by_ext)
+            await self.fetch_sp_product_ads(account, campaigns)
 
-            # 4. Request, poll, and download reporting metrics
+            if not wait_for_reports:
+                prior_awaiting = (
+                    await self.db.execute(
+                        select(SyncRun)
+                        .where(
+                            SyncRun.ads_account_id == account.id,
+                            SyncRun.status == "awaiting_reports",
+                            SyncRun.pending_reports.isnot(None),
+                        )
+                        .order_by(SyncRun.started_at.desc())
+                        .limit(1)
+                    )
+                ).scalars().first()
+                prior_pending = list(prior_awaiting.pending_reports or []) if prior_awaiting else []
+                tracked = await self.enqueue_reports(
+                    account,
+                    start_date,
+                    end_date,
+                    existing_pending=prior_pending,
+                    has_sb=has_sb,
+                    has_sd=has_sd,
+                )
+                sync_run.campaigns_count = len(all_campaigns)
+                sync_run.pending_reports = tracked
+                flag_modified(sync_run, "pending_reports")
+                await self.db.commit()
+
+                if prior_awaiting and prior_awaiting.id != sync_run.id:
+                    prior_awaiting.status = "completed"
+                    prior_awaiting.completed_at = datetime.now(timezone.utc)
+                    await self.db.commit()
+
+                poll_res = await self.poll_and_ingest_pending_reports(account, sync_run)
+                return {
+                    "status": "ok" if poll_res["pending_count"] == 0 else "awaiting_reports",
+                    "campaigns_synced": len(all_campaigns),
+                    "metrics_rows_synced": sync_run.metrics_rows_count or 0,
+                    "pending_reports_count": poll_res["pending_count"],
+                    "message": sync_run.error_message or "Sync completed.",
+                }
+
+            # 4. Synchronous reporting mode (used by unit tests & direct sync calls)
             try:
                 report_records = await self.request_and_download_report(account, start_date, end_date)
             except HTTPException as report_exc:
@@ -1210,7 +1923,7 @@ class AmazonAdsProvider(AdsProvider):
                     account.connection_status = "connected"
                     sync_run.status = "completed"
                     sync_run.completed_at = now_partial
-                    sync_run.campaigns_count = len(campaigns)
+                    sync_run.campaigns_count = len(all_campaigns)
                     sync_run.metrics_rows_count = 0
                     sync_run.error_message = (
                         "Amazon performance report is still pending on Amazon servers; "
@@ -1219,14 +1932,14 @@ class AmazonAdsProvider(AdsProvider):
                     await self.db.commit()
                     return {
                         "status": "partial",
-                        "campaigns_synced": len(campaigns),
+                        "campaigns_synced": len(all_campaigns),
                         "metrics_rows_synced": 0,
                         "message": sync_run.error_message,
                     }
                 raise
 
             # 5. Upsert metrics
-            upserted_count = await self.upsert_report_metrics(account, campaigns, report_records)
+            upserted_count = await self.upsert_report_metrics(account, all_campaigns, report_records)
 
             # Mark completed
             now_done = datetime.now(timezone.utc)
@@ -1236,14 +1949,14 @@ class AmazonAdsProvider(AdsProvider):
 
             sync_run.status = "completed"
             sync_run.completed_at = now_done
-            sync_run.campaigns_count = len(campaigns)
+            sync_run.campaigns_count = len(all_campaigns)
             sync_run.metrics_rows_count = upserted_count
 
             await self.db.commit()
 
             return {
                 "status": "ok",
-                "campaigns_synced": len(campaigns),
+                "campaigns_synced": len(all_campaigns),
                 "metrics_rows_synced": upserted_count,
                 "synced_at": now_done.isoformat(),
             }

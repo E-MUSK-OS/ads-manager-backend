@@ -728,7 +728,8 @@ async def get_recommendation_outcome(
 
         spend_flt = float(spend.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
         sales_flt = float(sales.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
-        acos = round((spend_flt / sales_flt) * 100, 2) if sales_flt > 0 else (None if spend_flt == 0 else float("inf"))
+        acos_inf = bool(spend_flt > 0 and sales_flt == 0)
+        acos = round((spend_flt / sales_flt) * 100, 2) if sales_flt > 0 else None
         cpc = round(spend_flt / clicks, 2) if clicks > 0 else None
         ctr = round((clicks / impressions) * 100, 2) if impressions > 0 else None
         cvr = round((orders / clicks) * 100, 2) if clicks > 0 else None
@@ -740,6 +741,7 @@ async def get_recommendation_outcome(
             "clicks": clicks,
             "impressions": impressions,
             "acos": acos,
+            "acos_is_infinite": acos_inf,
             "cpc": cpc,
             "ctr": ctr,
             "cvr": cvr,
@@ -788,7 +790,7 @@ async def get_recommendation_outcome(
         "orders_change_pct": pct_diff(float(after_metrics["orders"]), float(before_metrics["orders"])),
         "sales_diff": round(after_metrics["sales"] - before_metrics["sales"], 2),
         "sales_change_pct": pct_diff(after_metrics["sales"], before_metrics["sales"]),
-        "acos_diff": round(after_metrics["acos"] - before_metrics["acos"], 2) if (after_metrics["acos"] is not None and before_metrics["acos"] is not None and not math.isinf(after_metrics["acos"]) and not math.isinf(before_metrics["acos"])) else None,
+        "acos_diff": round(after_metrics["acos"] - before_metrics["acos"], 2) if (after_metrics["acos"] is not None and before_metrics["acos"] is not None) else None,
     }
 
     return {

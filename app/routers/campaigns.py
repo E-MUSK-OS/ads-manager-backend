@@ -181,6 +181,8 @@ async def get_campaigns_timeseries(
     start = start_date or (end - timedelta(days=6))
 
     camp_q = select(Campaign.id).where(Campaign.ads_account_id == ads_account_id)
+    if q and q.strip():
+        camp_q = camp_q.where(Campaign.name.ilike(f"%{q.strip()}%"))
     if state and state.upper() != "ALL":
         camp_q = camp_q.where(Campaign.state == state.upper())
     if delivery_status and delivery_status.upper() != "ALL":
@@ -570,7 +572,7 @@ async def report(
     account = await assert_owned_account(db, ads_account_id, current_user)
     today = today_for(account.marketplace)
     end_date = end or today
-    start_date = start or (end_date - timedelta(days=7))
+    start_date = start or (end_date - timedelta(days=6))
 
     metric_filters = {
         "min_spend": min_spend, "max_spend": max_spend,
@@ -614,7 +616,7 @@ async def summary(
 
     today = today_for(account.marketplace)
     end_date = end or today
-    start_date = start or (end_date - timedelta(days=7))
+    start_date = start or (end_date - timedelta(days=6))
     
     return await get_summary(db, account, start_date, end_date, granularity, compare=compare, campaign_id=campaign_id)
 
@@ -1220,6 +1222,11 @@ async def bulk_action(
                     })
                     continue
 
+                rules = marketplace_or_in(account.marketplace)
+                acc_min = float(rules.get("min_daily_budget", min_daily_budget))
+                acc_max = float(rules.get("max_daily_budget", max_daily_budget))
+                floor = max(acc_min, float(payload.min_budget_floor if payload.min_budget_floor is not None else acc_min))
+                cap = min(acc_max, float(payload.max_budget_cap if payload.max_budget_cap is not None else acc_max))
                 today = today_for(account.marketplace) if account else today_for("IN")
 
                 old_state = c.state
@@ -1264,7 +1271,7 @@ async def bulk_action(
                 # Write to Amazon Ads API first if real connected account
                 # PUT /sp/campaigns (https://advertising.amazon.com/API/docs/en-us/sponsored-products/3-0/openapi/prod#/Campaigns/updateCampaigns)
                 if not account.is_mock and account.refresh_token_encrypted:
-                    ext_id = c.external_id or str(c.id)
+                    ext_id = c.amazon_campaign_id or c.external_id or str(c.id)
                     item_payload = {"campaign_id": ext_id}
                     if target_state:
                         item_payload["state"] = target_state
@@ -1629,7 +1636,7 @@ async def get_campaign_ad_groups(
     account = (await db.execute(select(AdsAccount).where(AdsAccount.id == c.ads_account_id))).scalars().first()
     today = today_for(account.marketplace)
     end_date = end or today
-    start_date = start or (end_date - timedelta(days=7))
+    start_date = start or (end_date - timedelta(days=6))
     
     ag_res = await db.execute(select(AdGroup).where(AdGroup.campaign_id == c.id))
     ad_groups = ag_res.scalars().all()
@@ -2051,9 +2058,16 @@ async def patch_campaign_target(
             detail="Cannot modify targeting for a disconnected or inactive Amazon Ads account."
         )
 
+    rules = marketplace_or_in(account.marketplace)
+    min_bid = float(rules.get("min_bid", 1.0))
+    max_bid = float(rules.get("max_bid", 5000.0))
+    sym = str(rules.get("symbol", "₹"))
     if payload.bid is not None:
-        if payload.bid < 1.0 or payload.bid > 5000.0:
-            raise HTTPException(status_code=422, detail=[{"field": "bid", "message": "Bid must be between ₹1.00 and ₹5,000.00"}])
+        if payload.bid < min_bid or payload.bid > max_bid:
+            raise HTTPException(
+                status_code=422,
+                detail=[{"field": "bid", "message": f"Bid must be between {sym}{min_bid:,.2f} and {sym}{max_bid:,.2f}"}],
+            )
 
     provider = AmazonAdsProvider(db)
 

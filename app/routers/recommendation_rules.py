@@ -568,6 +568,7 @@ async def set_rule_active(
 
 
 @router.put("/rules/{id}/scope", response_model=RuleResponse)
+@router.patch("/rules/{id}/scope", response_model=RuleResponse)
 async def update_rule_scope(
     id: int,
     payload: ScopeUpdate,

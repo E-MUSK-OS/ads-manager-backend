@@ -14,6 +14,8 @@ class AdsAccountResponse(AdsAccountBase):
     user_id: int
     profile_id: Optional[str] = None
     region: Optional[str] = None
+    currency_code: Optional[str] = None
+    timezone: Optional[str] = None
     amazon_account_name: Optional[str] = None
     last_synced_at: Optional[datetime] = None
     connection_status: str = "connected"

@@ -4,7 +4,7 @@ from app.database import Base
 class MetricDaily(Base):
     __tablename__ = "metrics_daily"
     __table_args__ = (
-        CheckConstraint("entity_type IN ('campaign', 'ad_group', 'keyword')", name="check_entity_type"),
+        CheckConstraint("entity_type IN ('campaign', 'ad_group', 'keyword', 'target')", name="check_entity_type"),
         UniqueConstraint("entity_type", "entity_id", "date", name="uix_metric_daily")
     )
 
